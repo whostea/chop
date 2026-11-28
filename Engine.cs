@@ -32,15 +32,28 @@ static class Export
     /// Snapshot the project for the range [a, b) seconds on the caller's thread.
     /// The returned job renders to a file on any thread and returns how many seconds it took.
     /// </summary>
+    /// <summary>Peak of a stream after the zone stretcher (the mixer's own meter sees it before).</summary>
+    static float PeakOf(ISampleProvider src, CancellationToken ct)
+    {
+        var buf = new float[1 << 15]; float peak = 0; int n;
+        while ((n = src.Read(buf, 0, buf.Length)) > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            for (int i = 0; i < n; i++) { float v = Math.Abs(buf[i]); if (v > peak) peak = v; }
+        }
+        return peak;
+    }
+
     public static Func<string, CancellationToken, double> Prepare(Project p, double a, double b, bool normalize)
     {
-        Mixer Make()
+        var zones = p.FrozenZones();
+        ISampleProvider Make()
         {
             var m = new Mixer(p.Rate) { Offline = true };
             m.Load(p);
             m.SetRange(b, -1, -1);
             m.Seek((long)Math.Round(a * p.Rate));
-            return m;
+            return zones.Length > 0 ? new ZoneStretch(m, zones) : m;
         }
         var probe = normalize ? Make() : null;
         var mix = Make();
@@ -53,7 +66,8 @@ static class Export
                 // First pass only measures the peak; nothing is kept in memory.
                 var buf = new float[1 << 15];
                 while (probe.Read(buf, 0, buf.Length) > 0) ct.ThrowIfCancellationRequested();
-                float peak = Math.Max(probe.PeakL, probe.PeakR);
+                var pm = probe is ZoneStretch zs ? null : (Mixer)probe;
+                float peak = pm != null ? Math.Max(pm.PeakL, pm.PeakR) : PeakOf(Make(), ct);
                 if (peak > 1e-6f) gain = 0.966f / peak;
             }
             try { Writer.Save(path, new Guard(mix, gain, ct)); }
@@ -211,7 +225,7 @@ sealed class Monitor : ISampleProvider
 /// <summary>Live playback of the project mix.</summary>
 sealed class Player : IDisposable
 {
-    IAudioOut output; Mixer mix; Monitor mon; double from, last;
+    IAudioOut output; Mixer mix; ZoneStretch zs; Monitor mon; double from, last;
     public string Backend = "";
     public float MonitorGain = 1;
     /// <summary>Force a backend: "wasapi", "openal" or "none" (tests).</summary>
@@ -232,7 +246,8 @@ sealed class Player : IDisposable
         mix.SetRange(end, loopA, loopB);
         mix.Seek((long)Math.Round(fromSec * p.Rate));
         from = fromSec; last = 0;
-        mon = new Monitor(mix) { Gain = MonitorGain };
+        zs = new ZoneStretch(mix, p.FrozenZones());
+        mon = new Monitor(zs) { Gain = MonitorGain };
         var tries = new List<Func<IAudioOut>>();
         if (Prefer == "none") tries.Add(() => new NullBackend());
         if (Prefer == "openal") tries.Add(() => new OpenAlBackend());
@@ -250,9 +265,9 @@ sealed class Player : IDisposable
     public int VoicesBuilt => mix?.Built ?? 0;
     public void SetMonitor(float g) { MonitorGain = g; if (mon != null) mon.Gain = g; }
     /// <summary>The project structure changed while playing.</summary>
-    public void Reload(Project p) { if (Playing) mix.Load(p); }
+    public void Reload(Project p) { if (Playing) { mix.Load(p); zs.SetZones(p.FrozenZones()); } }
     public void SetRange(double end, double loopA, double loopB) { if (Playing) mix.SetRange(end, loopA, loopB); }
-    public void Seek(double sec) { if (Playing) { mix.Seek((long)Math.Round(sec * mix.Rate)); from = sec; last = 0; } }
+    public void Seek(double sec) { if (Playing) { mix.Seek((long)Math.Round(sec * mix.Rate)); zs.Reset(); from = sec; last = 0; } }
 
     public void Stop()
     {
@@ -269,9 +284,10 @@ sealed class Player : IDisposable
         get
         {
             if (mix == null) return 0;
-            long c = mix.Position;
+            // Through speed zones the timeline runs at the zone's tempo, so the clock is scaled by it.
+            double c = zs?.TimelineFrame ?? mix.Position, tempo = zs?.Tempo ?? 1;
             double since = Math.Min(0.25, (Stopwatch.GetTimestamp() - mix.ReadStamp) / (double)Stopwatch.Frequency);
-            double p = Math.Min(c, c + (since - output?.Latency ?? 0) * mix.Rate) / mix.Rate;
+            double p = Math.Min(c, c + (since - output?.Latency ?? 0) * tempo * mix.Rate) / mix.Rate;
             if (mix.Looping && mix.Wrapped) { if (p < mix.LoopStart) p += mix.LoopLen; return p; }
             p = Math.Max(p, from);
             if (p < last && last - p < 0.15) p = last; // swallow tiny backward steps from bursty stretchers

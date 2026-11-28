@@ -6,12 +6,14 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 
 ## What it does
 
-- **Canvas, not tracks.** Navigate it like a node graph: right-drag pans (with inertia), the wheel zooms at the cursor, `F` frames everything. Nodes snap to each other, to the markers and to the playhead.
+- **Canvas, not tracks.** Navigate it like a node graph: one zoom for both axes at the cursor, right-drag pans (with inertia), `F` frames everything. Pull a node's bottom edge to make it taller and see more of its waveform. Nodes snap to each other, to the markers and to the playhead.
 - **Start and end markers.** The playhead runs from `START` to `END`; that stretch is also what gets exported. Drag the flags on the ruler, or press `[` and `]` at the playhead.
 - **Lengths before decoding.** The duration is read from the file header in well under a millisecond (WAV, AIFF, FLAC, MP3, Ogg Vorbis/Opus, MP4/M4A), so a dragged file already shows its real size while it is still in the air. Decoding then streams in behind it and the node is playable right away.
 - **Fast mixer.** Playback and export share one engine; an export of a few minutes takes tens of milliseconds (hundreds of times faster than realtime), voices render in parallel, and the current range is pre-rendered in the background so dragging it out is instant.
 - **Per-node speed 0.5× – 2×.** `keep pitch` off is classic nightcore (pitch follows speed); on keeps the pitch (time-stretch). Plus pitch shift ±12 semitones, gain, mute, fades, trim, split, duplicate, rename. Full undo/redo.
-- **Speed curve.** Press `V` and drag inside a node to bend its speed over time: ramp a 100 bpm track up to 120 so it meets the next one. The node stretches as you drag and the waveform shows exactly what will play.
+- **Speed zones.** Press `Z` for a zone node: between its edges the whole project plays faster or slower along a Bézier curve you draw inside it (0.5× – 2×), with the pitch kept. The tracks themselves never stretch; the playhead just runs through that stretch of time at the curve's speed, and the export follows it.
+- **Images and videos.** Drop pictures, GIFs or videos (silent, looping) next to the audio as references; move and resize them like nodes.
+- **Glass controls.** Transport, volume and settings sit in a dock at the bottom; right-click a node or a zone and its controls slide up above it.
 - **Notes and comments.** `M` pins a note to the timeline at the playhead, `C` wraps the selection in a titled frame that moves everything inside it.
 - **Edits never click.** Changing gain, fades or a trim while playing keeps the running voices; anything that really moves the sound is cross-faded over a few milliseconds.
 - **Two volumes.** `master` is part of the mix and of the export; `app` only changes what you hear.
@@ -24,8 +26,10 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 
 | Action | How |
 | --- | --- |
-| Add audio | drop files on the canvas (hold `Shift` to stack them as a column), or `Ctrl+O` |
-| Pan / zoom | right or middle drag / wheel. `Ctrl`+wheel: node height, `Shift`/`Alt`+wheel: scroll |
+| Add audio, images, video | drop files on the canvas (hold `Shift` to stack them as a column), or `Ctrl+O` |
+| Pan / zoom | right or middle drag / wheel (both axes, at the cursor). `Shift`+wheel: scroll time, `Ctrl`/`Alt`+wheel: scroll up and down |
+| Node height | drag a node's bottom edge |
+| Controls of a node or zone | right-click it (without dragging). `Esc` closes |
 | Frame everything / the selection | `F` |
 | Move a node | drag it. `Alt`: leave a copy behind, `Shift`: no snapping |
 | Trim / fade | drag a node's edge / the dots in its top corners |
@@ -35,16 +39,16 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Play / stop, loop | `Space`, `L` |
 | Cut a node | `S` cuts the node under the mouse where the mouse is (no node under it: at the playhead) |
 | Delete, duplicate | `Del`, `Ctrl+D` |
-| Mute | the `M` chip on the node, or `Ctrl+M` |
+| Mute | the speaker chip on the node, or `Ctrl+M` |
 | Rename | `F2`, or double-click a node's name |
 | Note on the timeline | `M` at the playhead, then type. Drag the flag to move it, double-click to rename, `Del` removes it |
 | Comment frame | `C` around the selection (or at the mouse). Drag the title to move it with its nodes, the corner to resize |
-| Speed curve | `V`, then drag inside a node. Double-click or right-click a point to remove it, `flatten` clears the curve |
+| Speed zone | `Z` (under the selection, or at the playhead). Drag its header to move it, its edges to resize; click inside to add a curve point, drag points up (faster) or down (slower), drag a selected point's handles (`Alt` breaks the tangent), double-click a point to remove it |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
-| Speed, pitch, gain | the side panel, for whatever is selected |
+| Speed, pitch, gain | right-click the node |
 | Drag the result out | drag the `DRAG OUT` button; a plain click or `Ctrl+C` copies it as a file |
 | Save as, open export folder | `Ctrl+S`, `Ctrl+E` |
-| Hide the side panel, full screen | `Tab`, `F11` |
+| Full screen | `F11` |
 | Reset a slider | double-click or right-click it |
 | All shortcuts | `F1` |
 
@@ -70,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 produces `dist\Chop.exe` and `dist\ChopSetup.exe`. The version lives in `Directory.Build.props`; a release is a GitHub release tagged `vX.Y.Z` with both files attached (the updater looks for the asset named `Chop.exe`).
 
-Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing with a simulated mouse, speed curves, click-free live edits, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image).
+Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing with a simulated mouse, speed zones, click-free live edits, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image).
 
 ## Credits
 

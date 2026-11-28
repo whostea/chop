@@ -15,7 +15,7 @@ interface IHost
     void PickFiles(Action<string[]> done);
     void SaveAs(string suggested, Action<string> done);
     void Open(string pathOrUrl);
-    /// <summary>0 arrow, 1 resize horizontally, 2 hand, 3 move, 4 text, 5 resize diagonally.</summary>
+    /// <summary>0 arrow, 1 resize horizontally, 2 hand, 3 move, 4 text, 5 resize diagonally, 6 resize vertically.</summary>
     void SetCursor(int kind);
     void ToggleFullscreen();
 }
@@ -29,10 +29,12 @@ struct In
 }
 
 /// <summary>
-/// The whole application surface, drawn with Skia: a side panel on the left and an infinite canvas
-/// where X is time and Y is free. Audio files are nodes; whatever overlaps in time plays together.
-/// The playhead runs from the start marker to the end marker. Input arrives as queued events and is
-/// consumed once per frame, so all state lives on one thread (the caller holds Sync around Push and Frame).
+/// The whole application surface, drawn with Skia: an infinite canvas navigated like a node editor (one
+/// zoom for both axes). X is time, Y is free; whatever overlaps in time plays together. Audio files are
+/// nodes, speed zones are nodes that bend the tempo of the whole project, images and videos are nodes
+/// that just sit there. A glass dock at the bottom holds the transport; right-clicking a node opens its
+/// controls above the dock. Input arrives as queued events and is consumed once per frame, so all state
+/// lives on one thread (the caller holds Sync around Push and Frame).
 /// </summary>
 sealed partial class Stage
 {
@@ -44,37 +46,50 @@ sealed partial class Stage
     /// <summary>A name is being typed: the window must let key presses through as text.</summary>
     public volatile bool Editing;
 
-    const float RulerH = 50, FlagH = 20, RowSnap = 36, SideW = 300;
+    const float RulerH = 50, FlagH = 20, RowSnap = 36;
+    /// <summary>World units per second of timeline: X and Y share one zoom, like any node editor.</summary>
+    const double TS = 10;
+    const double ZMin = 0.002, ZMax = 2000;
     readonly Ui ui = new();
     readonly Queue<In> queue = new();
     readonly Stopwatch clock = Stopwatch.StartNew();
     double lastTime; float dt, W, H, time;
+    SKSurface frameSurf;   // the surface being drawn, for the glass panels' backdrop blur (may be null)
 
-    // side panel: SB is its current width, the canvas starts right of it
-    bool sideOpen = true; readonly Spring sideA = new(1, 380, 0.85f); float SB = SideW;
-
-    // camera: seconds at the canvas' left edge, pixels per second, world y at the top, vertical zoom
-    double camT = -1, pps = 60, camY = -60, zy = 1;
-    double tgtPps = 60, tgtZy = 1, anchorT, anchorWy; float anchorX, anchorY;
+    // camera: seconds at the left edge, zoom (pixels per world unit), world y at the top
+    double camT = -1, z = 6, camY = -60;
+    double tgtZ = 6, anchorT, anchorWy; float anchorX, anchorY;
     bool fly; double flyT, flyY; float velT, velY;
+    double pps => z * TS;
 
     // pointer
     float mx, my; bool lmb, rPressed, rReleased, mPressed, mReleased, ctrl, shift, alt;
     float wheel, wheelX;
 
-    enum Mode { None, Pan, Marquee, Move, TrimL, TrimR, FadeIn, FadeOut, Scrub, MarkA, MarkB, Note, CommentMove, CommentSize, Curve }
-    Mode mode; int panButton; float downX, downY, panX, panY; bool moved, pushed, baseShift;
-    Node grab; double grabOff, oPos, oLen, oSrc; float grabOffY; List<CurvePt> oCurve;
+    enum Mode { None, Pan, Marquee, Move, TrimL, TrimR, FadeIn, FadeOut, NodeHeight, Scrub, MarkA, MarkB, Note, CommentMove, CommentSize, ZoneMove, ZoneL, ZoneR, ZoneH, ZonePt, ZoneHandle, MediaMove, MediaSize }
+    Mode mode; int panButton; float downX, downY, panX, panY; bool moved, pushed, baseShift, rMoved;
+    Node grab; double grabOff, oPos, oLen, oSrc; float grabOffY, oHgt;
     readonly List<(Node n, double pos, float y)> origs = new();
+    readonly List<(SpeedZone z, double t0, float y)> zOrigs = new();
+    readonly List<(MediaItem m, double t, float y)> mOrigs = new();
     readonly HashSet<Node> baseSel = new();
     double mqT, mqY;
     Node hover; Mode hoverZone; bool hoverMute;
     double snapLine = double.NaN; readonly Spring snapA = new(0, 500, 1);
 
-    // notes on the timeline, comment frames, the speed curve
+    // notes on the timeline, comment frames
     Mark selMark, grabMark, hoverMark; Comment selComment, grabC, hoverC; bool hoverCSize;
     double cT0, cT1; float cY0, cY1;
-    bool curveMode; int curveIdx = -1, hoverPt = -1; bool pinStart, pinEnd, endPinned; double curveSrcEnd;
+
+    // speed zones and media
+    SpeedZone grabZ, hoverZ, ptZone; int ptIdx = -1, hoverPt = -1, handleSide; Mode hoverZMode;
+    double zT0, zT1; float zH;
+    MediaItem grabM, hoverM; Mode hoverMMode; double mT, mWt; float mY, mHw;
+    readonly Dictionary<string, MediaAsset> assets = new(StringComparer.OrdinalIgnoreCase);
+
+    // right-click controls, volume pop-up
+    object ctx; object rTarget;
+    bool volOpen;
 
     // inline text editing (rename a node, a note, a comment)
     object edit; string editText = ""; int caret; bool editAll; float editBlink;
@@ -93,15 +108,15 @@ sealed partial class Stage
     string[] dragFiles; readonly List<(string name, double sec)> dragMeta = new(); float dragX, dragY; readonly Spring dragA = new(0, 400, 1);
 
     // panels
-    bool settings, help; readonly Spring settingsA = new(0, 420, 0.85f), helpA = new(0, 420, 0.85f), inspA = new(0, 420, 0.8f), emptyA = new(1, 200, 1);
+    bool settings, help; readonly Spring settingsA = new(0, 420, 0.85f), helpA = new(0, 420, 0.85f), emptyA = new(1, 200, 1);
     readonly List<(string text, float age)> toasts = new();
     string title = "";
     Updater.Info update; bool updateReady, updateBusy; volatile bool downloading; string updateStatus = "";
 
-    double X2T(float x) => camT + (x - SB) / pps;
-    float T2X(double t) => SB + (float)((t - camT) * pps);
-    double Y2W(float y) => camY + (y - RulerH) / zy;
-    float W2Y(double wy) => RulerH + (float)((wy - camY) * zy);
+    double X2T(float x) => camT + x / pps;
+    float T2X(double t) => (float)((t - camT) * pps);
+    double Y2W(float y) => camY + (y - RulerH) / z;
+    float W2Y(double wy) => RulerH + (float)((wy - camY) * z);
 
     public void Push(In e) { lock (Sync) queue.Enqueue(e); Host?.Frame(); }
     public void Toast(string s) { toasts.Add((s, 0)); }
@@ -109,16 +124,15 @@ sealed partial class Stage
     // ---------- frame ----------
 
     /// <summary>Consume input, advance animations and draw. Returns true when another frame is needed.</summary>
-    public bool Frame(SKCanvas c, float w, float h, GRContext gr = null)
+    public bool Frame(SKCanvas c, float w, float h, GRContext gr = null, SKSurface surface = null)
     {
         lock (Sync)
         {
             double now = clock.Elapsed.TotalSeconds;
             dt = (float)Math.Clamp(now - lastTime, 0.0005, 0.05); lastTime = now; time += dt;
-            W = w; H = h;
+            W = w; H = h; frameSurf = surface;
             Anim.Busy = false;
             ui.C = c; ui.Dt = dt;
-            SB = SideW * Math.Clamp(sideA.To(sideOpen ? 1 : 0, dt), 0, 1.05f);
 
             PumpInput();
             LayoutPanels();
@@ -128,21 +142,22 @@ sealed partial class Stage
             UpdateCamera();
 
             c.Clear(Th.Bg);
-            c.Save();
-            c.ClipRect(new SKRect(SB, 0, W, H));
             DrawGrid();
             DrawFft(gr);
             DrawComments();
+            DrawMedia();
+            DrawZones();
             DrawNodes();
             DrawOverlays();
             DrawRuler();
-            c.Restore();
             DrawPanels();
             ui.EndFrame();
             UpdateTitle();
             Editing = edit != null;
             if (edit != null) Anim.Busy = true; // the caret blinks
-            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || loading.Count > 0 || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None;
+            frameSurf = null;
+            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || loading.Count > 0 || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None
+                || P.Media.Any(m => m.Asset.Animated);
         }
     }
 
@@ -164,7 +179,7 @@ sealed partial class Stage
                 case InKind.Move: mx = e.X; my = e.Y; break;
                 case InKind.Down:
                     mx = e.X; my = e.Y; edge = true;
-                    if (edit != null) CommitEdit();
+                    if (edit != null && !EditBoxHit(e.X, e.Y)) CommitEdit();
                     if (e.Button == 0) { lmb = true; ui.Pressed = true; ui.Double = e.Clicks >= 2; }
                     else if (e.Button == 1) { rPressed = true; ui.RPressed = true; }
                     else mPressed = true;
@@ -195,7 +210,8 @@ sealed partial class Stage
         dragFiles = e.Files;
         dragMeta.Clear();
         // Header-only probe: the preview already shows real lengths while the files are still in the air.
-        foreach (string f in e.Files) dragMeta.Add((Path.GetFileName(f), Probe.Read(f)?.Seconds ?? 0));
+        foreach (string f in e.Files)
+            dragMeta.Add((Path.GetFileName(f), MediaAsset.IsMedia(f) ? -1 : Probe.Read(f)?.Seconds ?? 0));
     }
 
     /// <summary>Files land in a row one after another; with Shift they stack into a column and play together.</summary>
@@ -204,12 +220,18 @@ sealed partial class Stage
         if (files == null || files.Length == 0) return;
         P.Push();
         ClearSelection();
-        double t = P.Nodes.Count == 0 && !TestMode ? 0 : Math.Max(0, Snap(X2T(Math.Max(x, SB)), null));
+        bool first = P.Nodes.Count == 0 && P.Media.Count == 0;
+        double t = first && !TestMode ? 0 : Math.Max(0, Snap(X2T(x), null));
         float wy = (float)(Math.Round((Y2W(Math.Max(y, RulerH)) - Node.H / 2) / RowSnap) * RowSnap);
-        if (P.Nodes.Count == 0 && !TestMode) wy = 0;
-        bool first = P.Nodes.Count == 0;
+        if (first && !TestMode) wy = 0;
         foreach (string f in files)
         {
+            if (MediaAsset.IsMedia(f))
+            {
+                var m = AddMedia(f, t, wy);
+                if (column) wy += m.Hw + 12; else t += m.Wt;
+                continue;
+            }
             var c = Clip.Create(f);
             loading.Add(c);
             if (c.Seconds > 0)
@@ -235,6 +257,19 @@ sealed partial class Stage
         P.Nodes.Add(n);
         return n;
     }
+
+    MediaItem AddMedia(string path, double t, float wy)
+    {
+        if (!assets.TryGetValue(path, out var a)) assets[path] = a = MediaAsset.Create(path);
+        var m = new MediaItem { Asset = a, T = t, Y = wy, Hw = 220, Selected = true };
+        m.Wt = m.Hw * Aspect(a) / TS;
+        m.Sized = a.Ready && a.Width > 0;
+        m.Pop.Snap(0.55f); m.Pop.T = 1;
+        P.Media.Add(m);
+        return m;
+    }
+
+    static double Aspect(MediaAsset a) => a.Width > 0 && a.Height > 0 ? a.Width / (double)a.Height : 16 / 9.0;
 
     void UpdateFiles()
     {
@@ -265,6 +300,15 @@ sealed partial class Stage
             Changed(true);
         }
         if (loading.Count > 0) Anim.Busy = true;
+
+        // Media: apply the real aspect ratio once known; pause decoders of media that left the canvas (undo, delete).
+        foreach (var m in P.Media)
+        {
+            if (!m.Sized && m.Asset.Ready && m.Asset.Width > 0) { m.Wt = m.Hw * Aspect(m.Asset) / TS; m.Sized = true; }
+            if (m.Asset.Loading) Anim.Busy = true;
+            if (m.Asset.Error != null && !m.Sized) { Toast($"can't open {m.Asset.Name}: {m.Asset.Error}"); m.Sized = true; }
+        }
+        foreach (var a in assets.Values) a.SetActive(P.Media.Any(m => m.Asset == a));
     }
 
     // ---------- model changes ----------
@@ -282,17 +326,19 @@ sealed partial class Stage
     void ClearSelection()
     {
         foreach (var n in P.Nodes) n.Selected = false;
-        selMark = null; selComment = null;
+        foreach (var q in P.Zones) q.Selected = false;
+        foreach (var m in P.Media) m.Selected = false;
+        selMark = null; selComment = null; ptZone = null; ptIdx = -1;
     }
 
     static void SplitNode(Project p, Node a, double t)
     {
         double d = t - a.Pos;
         var b = a.Clone();
-        b.SrcStart = a.SrcAt(d); b.ShiftCurve(d);
+        b.SrcStart = a.SrcAt(d);
         b.Pos = t; b.Len = a.End - t; b.LastPos = b.Pos;
         b.FadeIn = Math.Min(0.005, b.Len / 2); b.FadeOut = Math.Min(a.FadeOut, b.Len / 2);
-        a.Len = d; a.CutCurve(d);
+        a.Len = d;
         a.FadeOut = Math.Min(0.005, a.Len / 2); a.FadeIn = Math.Min(a.FadeIn, a.Len / 2);
         a.Whole = b.Whole = false;
         b.Pop.Snap(0.94f); b.Pop.T = 1; a.Pop.Snap(0.96f); a.Pop.T = 1;
@@ -300,7 +346,7 @@ sealed partial class Stage
     }
 
     /// <summary>Cut the node under the mouse where the mouse is; otherwise cut at the playhead.</summary>
-    void Split(bool atMouse)
+    void Split(bool atMouse, Node only = null)
     {
         var target = atMouse && !overUi && my > RulerH && mode == Mode.None ? NodeAt(mx, my) : null;
         if (target != null)
@@ -319,7 +365,8 @@ sealed partial class Stage
         bool done = false;
         foreach (var a in P.Nodes.ToList())
         {
-            if (t <= a.Pos + 1e-6 || t >= a.End - 1e-6 || (anySel && !a.Selected)) continue;
+            if (t <= a.Pos + 1e-6 || t >= a.End - 1e-6) continue;
+            if (only != null ? a != only : anySel && !a.Selected) continue;
             if (!done) { P.Push(); done = true; }
             SplitNode(P, a, t);
         }
@@ -330,10 +377,20 @@ sealed partial class Stage
     {
         if (selMark != null) { P.Push(); P.Marks.Remove(selMark); selMark = null; P.Touch(); return; }
         if (selComment != null) { P.Push(); P.Comments.Remove(selComment); selComment = null; P.Touch(); return; }
+        if (ptZone != null && ptIdx >= 0 && ptIdx < ptZone.Pts.Count && ptZone.Pts.Count > 2)
+        {
+            P.Push(); ptZone.Pts.RemoveAt(ptIdx); ptZone.Smooth(); ptIdx = -1; Changed(true); return;
+        }
         var sel = Selected;
-        if (sel.Count == 0) return;
+        var zs = P.Zones.Where(q => q.Selected).ToList();
+        var ms = P.Media.Where(q => q.Selected).ToList();
+        if (sel.Count == 0 && zs.Count == 0 && ms.Count == 0) return;
         P.Push();
         foreach (var n in sel) { ghosts.Add((n, 0)); P.Nodes.Remove(n); }
+        foreach (var q in zs) P.Zones.Remove(q);
+        foreach (var q in ms) P.Media.Remove(q);
+        if (ctx is Node cn && sel.Contains(cn) || ctx is SpeedZone cz && zs.Contains(cz)) ctx = null;
+        ptZone = null; ptIdx = -1;
         Changed(true);
     }
 
@@ -349,6 +406,7 @@ sealed partial class Stage
             a.Selected = false;
             P.Nodes.Add(b);
         }
+        if (ctx is Node) ctx = P.Nodes[^1];
         Changed(true);
     }
 
@@ -361,7 +419,7 @@ sealed partial class Stage
         Changed(structural);
     }
 
-    // ---------- notes and comments ----------
+    // ---------- notes, comments, zones ----------
 
     void AddMark()
     {
@@ -382,19 +440,50 @@ sealed partial class Stage
         if (sel.Count > 0)
         {
             c.T0 = sel.Min(n => n.Pos) - 14 / pps; c.T1 = sel.Max(n => n.End) + 14 / pps;
-            c.Y0 = sel.Min(n => n.Y) - 40; c.Y1 = sel.Max(n => n.Y) + Node.H + 14;
+            c.Y0 = sel.Min(n => n.Y) - (float)(40 / z); c.Y1 = sel.Max(n => n.Bottom) + (float)(14 / z);
         }
         else
         {
-            bool inGraph = mx > SB && my > RulerH;
-            double t = X2T(inGraph ? mx : SB + (W - SB) / 2 - 180);
+            bool inGraph = my > RulerH && !overUi;
+            double t = X2T(inGraph ? mx : W / 2 - 180);
             float wy = MathF.Round((float)Y2W(inGraph ? my : H / 2 - 100) / RowSnap) * RowSnap;
-            c.T0 = t; c.T1 = t + 360 / pps; c.Y0 = wy; c.Y1 = wy + 216;
+            c.T0 = t; c.T1 = t + 360 / pps; c.Y0 = wy; c.Y1 = wy + (float)(216 / z);
         }
         P.Comments.Add(c);
         ClearSelection(); selComment = c;
         P.Touch();
         BeginEdit(c, c.Text);
+    }
+
+    /// <summary>A speed zone over the selected nodes' time range (or 8 s from the playhead), placed under them.</summary>
+    public void AddZone()
+    {
+        P.Push();
+        var sel = Selected;
+        double t0, t1; float y;
+        if (sel.Count > 0) { t0 = sel.Min(n => n.Pos); t1 = sel.Max(n => n.End); y = sel.Max(n => n.Bottom) + 24; }
+        else
+        {
+            t0 = Math.Max(0, P.Cursor); t1 = t0 + 8;
+            y = P.Nodes.Count > 0 ? P.Nodes.Max(n => n.Bottom) + 24 : 0;
+        }
+        y = MathF.Ceiling(y / RowSnap) * RowSnap;
+        var zn = new SpeedZone { T0 = t0, T1 = t1, Y = y };
+        zn.Pts.Add(new ZPt(0, 0)); zn.Pts.Add(new ZPt(1, 0));
+        zn.Smooth();
+        zn.Pop.Snap(0.6f); zn.Pop.T = 1;
+        P.Zones.Add(zn);
+        ClearSelection(); zn.Selected = true;
+        Changed(true);
+        Toast("speed zone · click inside to add points, drag them to bend the speed · the pitch stays");
+    }
+
+    void FlattenZone(SpeedZone q)
+    {
+        P.Push();
+        q.Pts.Clear(); q.Pts.Add(new ZPt(0, 0)); q.Pts.Add(new ZPt(1, 0)); q.Smooth();
+        if (ptZone == q) ptIdx = -1;
+        Changed(true);
     }
 
     // ---------- text editing ----------
@@ -404,6 +493,9 @@ sealed partial class Stage
         edit = target; editText = text ?? ""; caret = editText.Length; editAll = editText.Length > 0; editBlink = 0;
         Editing = true;
     }
+
+    /// <summary>The click lands in the box being typed into (the control panel's name field): keep editing.</summary>
+    bool EditBoxHit(float x, float y) => edit is Node && ctx == edit && ctxNameRect.Contains(x, y);
 
     void CommitEdit()
     {
@@ -463,7 +555,7 @@ sealed partial class Stage
         if (selMark != null) { BeginEdit(selMark, selMark.Text); return; }
         if (selComment != null) { BeginEdit(selComment, selComment.Text); return; }
         var n = Selected.FirstOrDefault();
-        if (n != null) BeginEdit(n, n.Name);
+        if (n != null) { ctx = n; BeginEdit(n, n.Name); }
     }
 
     // ---------- keys ----------
@@ -478,29 +570,38 @@ sealed partial class Stage
             case Key.S when ctrl: SaveAs(); break;
             case Key.S: Split(true); break;
             case Key.Delete: case Key.Back: DeleteSelected(); break;
-            case Key.Z when ctrl && shift: case Key.Y when ctrl: if (P.Redo()) { selMark = null; selComment = null; Changed(true); } break;
-            case Key.Z when ctrl: if (P.Undo()) { selMark = null; selComment = null; Changed(true); } break;
+            case Key.Z when ctrl && shift: case Key.Y when ctrl: if (P.Redo()) AfterUndo(); break;
+            case Key.Z when ctrl: if (P.Undo()) AfterUndo(); break;
+            case Key.Z: AddZone(); break;
             case Key.D when ctrl: Duplicate(); break;
             case Key.A when ctrl: foreach (var n in P.Nodes) n.Selected = true; selMark = null; selComment = null; break;
             case Key.C when ctrl: CopyOut(); break;
             case Key.C: AddComment(); break;
             case Key.E when ctrl: Directory.CreateDirectory(Cfg.I.ExportDir); Host?.Open(Cfg.I.ExportDir); break;
-            case Key.O when ctrl: Host?.PickFiles(f => { lock (Sync) DropFiles(f, T2X(P.ContentEnd), W2Y(Node.H / 2), false); Host?.Frame(); }); break;
-            case Key.Escape: ClearSelection(); break;
+            case Key.O when ctrl: OpenFiles(); break;
+            case Key.Escape: if (ctx != null || volOpen) { ctx = null; volOpen = false; } else ClearSelection(); break;
             case Key.OemOpenBrackets: case Key.I: SetStart(P.Cursor); break;
             case Key.OemCloseBrackets: case Key.O: SetEnd(P.Cursor); break;
             case Key.Home: Seek(P.Start); break;
             case Key.End: Seek(P.End); break;
             case Key.F: FrameAll(Selected.Count > 0); break;
-            case Key.L: loop = !loop; Cfg.I.Loop = loop; Cfg.I.Save(); ApplyRange(); break;
+            case Key.L: ToggleLoop(); break;
             case Key.M when ctrl: ApplyNodes(null, n => n.Mute = !n.Mute, false); break;
             case Key.M: AddMark(); break;
-            case Key.V: curveMode = !curveMode; Toast(curveMode ? "speed curve: drag inside a node to bend its speed" : "speed curve off"); break;
             case Key.F2: Rename(); break;
             case Key.F11: Host?.ToggleFullscreen(); break;
-            case Key.Tab: sideOpen = !sideOpen; break;
             case Key.F1: help = true; break;
         }
+    }
+
+    void OpenFiles() => Host?.PickFiles(f => { lock (Sync) DropFiles(f, T2X(P.ContentEnd), W2Y(Node.H / 2), false); Host?.Frame(); });
+    void ToggleLoop() { loop = !loop; Cfg.I.Loop = loop; Cfg.I.Save(); ApplyRange(); }
+
+    void AfterUndo()
+    {
+        selMark = null; selComment = null; ptZone = null; ptIdx = -1;
+        if (ctx is Node n && !P.Nodes.Contains(n) || ctx is SpeedZone q && !P.Zones.Contains(q)) ctx = null;
+        Changed(true);
     }
 
     void SetStart(double t)
@@ -559,66 +660,60 @@ sealed partial class Stage
     void FrameAll(bool selectionOnly)
     {
         var ns = selectionOnly ? Selected : P.Nodes;
-        if (ns.Count == 0) { flyT = -1; tgtPps = 60; flyY = -60; tgtZy = 1; fly = true; return; }
-        double a = Math.Min(ns.Min(n => n.Pos), selectionOnly ? double.MaxValue : P.Start), b = Math.Max(ns.Max(n => n.End), selectionOnly || double.IsNaN(P.EndMark) ? 0 : P.EndMark);
-        double y0 = ns.Min(n => n.Y), y1 = ns.Max(n => n.Y) + Node.H;
+        double a = double.MaxValue, b = double.MinValue, y0 = double.MaxValue, y1 = double.MinValue;
+        void Box(double t0, double t1, double w0, double w1) { a = Math.Min(a, t0); b = Math.Max(b, t1); y0 = Math.Min(y0, w0); y1 = Math.Max(y1, w1); }
+        foreach (var n in ns) Box(n.Pos, n.End, n.Y, n.Bottom);
         if (!selectionOnly)
-            foreach (var c in P.Comments) { a = Math.Min(a, c.T0); b = Math.Max(b, c.T1); y0 = Math.Min(y0, c.Y0); y1 = Math.Max(y1, c.Y1); }
-        float side = sideOpen ? SideW : 0;
-        float w = Math.Max(200, W - side - 140), h = Math.Max(120, H - RulerH - 90);
-        tgtPps = Math.Clamp(w / Math.Max(0.05, b - a), 0.02, 96000);
-        tgtZy = Math.Clamp(Math.Min(1.0, h / Math.Max(Node.H, y1 - y0)), 0.2, 1);
-        flyT = a - 70 / tgtPps;
-        flyY = (y0 + y1) / 2 - (H - RulerH) / 2 / tgtZy;
+        {
+            foreach (var q in P.Zones) Box(q.T0, q.T1, q.Y, q.Bottom);
+            foreach (var m in P.Media) Box(m.T, m.T + m.Wt, m.Y, m.Y + m.Hw);
+            foreach (var c in P.Comments) Box(c.T0, c.T1, c.Y0, c.Y1);
+        }
+        if (a > b) { flyT = -1; tgtZ = 6; flyY = -60; fly = true; return; }
+        float w = Math.Max(200, W - 140), h = Math.Max(120, H - RulerH - DockSpace - 40);
+        // One zoom for both axes: fit whichever direction is tighter.
+        tgtZ = Math.Clamp(Math.Min(w / Math.Max(0.05 * TS, (b - a) * TS), h / Math.Max(Node.H, y1 - y0)), ZMin, ZMax);
+        double tp = tgtZ * TS;
+        flyT = (a + b) / 2 - W / 2 / tp;
+        flyY = (y0 + y1) / 2 - (H - RulerH - DockSpace) / 2 / tgtZ;
         fly = true;
-        if (W <= 0) { pps = tgtPps; zy = tgtZy; camT = flyT; camY = flyY; fly = false; } // first layout: no animation
+        if (W <= 0) { z = tgtZ; camT = a - 70 / tp; camY = y0 - 60 / tgtZ; fly = false; } // first layout: no animation
     }
 
     void UpdateCamera()
     {
         if (fly)
         {
-            double lp = Anim.To(Math.Log(pps), Math.Log(tgtPps), 9, dt, 1e-4);
-            pps = Math.Exp(lp);
+            z = Math.Exp(Anim.To(Math.Log(z), Math.Log(tgtZ), 9, dt, 1e-4));
             camT = Anim.To(camT, flyT, 9, dt, 0.2 / pps);
-            zy = Anim.To(zy, tgtZy, 9, dt, 1e-4);
-            camY = Anim.To(camY, flyY, 9, dt, 0.2);
-            if (Math.Abs(Math.Log(pps / tgtPps)) < 1e-3 && Math.Abs(camT - flyT) * pps < 0.5 && Math.Abs(camY - flyY) < 0.5) { fly = false; pps = tgtPps; zy = tgtZy; camT = flyT; camY = flyY; }
+            camY = Anim.To(camY, flyY, 9, dt, 0.2 / z);
+            if (Math.Abs(Math.Log(z / tgtZ)) < 1e-3 && Math.Abs(camT - flyT) * pps < 0.5 && Math.Abs(camY - flyY) * z < 0.5) { fly = false; z = tgtZ; camT = flyT; camY = flyY; }
             return;
         }
-        // Zoom eases towards its target while keeping the point under the cursor fixed.
-        if (Math.Abs(Math.Log(pps / tgtPps)) > 1e-4)
+        // Zoom eases towards its target while keeping the point under the cursor fixed, on both axes at once.
+        if (Math.Abs(Math.Log(z / tgtZ)) > 1e-4)
         {
-            pps = Math.Exp(Anim.To(Math.Log(pps), Math.Log(tgtPps), 20, dt, 1e-5));
+            z = Math.Exp(Anim.To(Math.Log(z), Math.Log(tgtZ), 20, dt, 1e-5));
             camT = anchorT - anchorX / pps;
+            camY = anchorWy - (anchorY - RulerH) / z;
         }
-        if (Math.Abs(zy - tgtZy) > 1e-4)
-        {
-            zy = Anim.To(zy, tgtZy, 20, dt, 1e-5);
-            camY = anchorWy - (anchorY - RulerH) / zy;
-        }
+        else z = tgtZ;
         // Inertia after a pan.
         if (mode != Mode.Pan && (Math.Abs(velT) > 2 || Math.Abs(velY) > 2))
         {
-            camT -= velT * dt / pps; camY -= velY * dt / zy;
+            camT -= velT * dt / pps; camY -= velY * dt / z;
             float k = MathF.Exp(-7 * dt);
             velT *= k; velY *= k;
             Anim.Busy = true;
         }
     }
 
-    void ZoomX(float steps, float atX)
+    void Zoom(float steps, float atX, float atY)
     {
         fly = false;
-        anchorX = atX - SB; anchorT = X2T(atX);
-        tgtPps = Math.Clamp(tgtPps * Math.Pow(1.22, steps), 0.02, 96000);
-    }
-
-    void ZoomY(float steps, float atY)
-    {
-        fly = false;
+        anchorX = atX; anchorT = X2T(atX);
         anchorY = atY; anchorWy = Y2W(atY);
-        tgtZy = Math.Clamp(tgtZy * Math.Pow(1.15, steps), 0.2, 3);
+        tgtZ = Math.Clamp(tgtZ * Math.Pow(1.2, steps), ZMin, ZMax);
     }
 
     // ---------- snapping ----------
@@ -639,6 +734,7 @@ sealed partial class Stage
             if (n == skip || (skipSelected && n.Selected)) continue;
             Try(n.Pos); Try(n.End);
         }
+        foreach (var q in P.Zones) if (q != grabZ) { Try(q.T0); Try(q.T1); }
         if (best != t) snapLine = best;
         return best;
     }
@@ -648,8 +744,11 @@ sealed partial class Stage
     SKRect NodeRect(Node n)
     {
         float x = T2X(n.Pos + n.Vx.X), y = W2Y(n.Y + n.Vy.X);
-        return new SKRect(x, y, x + Math.Max(2, (float)(n.Len * pps)), y + Node.H * (float)zy);
+        return new SKRect(x, y, x + Math.Max(2, (float)(n.Len * pps)), y + Math.Max(3, n.Hgt * (float)z));
     }
+
+    SKRect ZoneRect(SpeedZone q) { float x0 = T2X(q.T0), y0 = W2Y(q.Y); return new(x0, y0, Math.Max(x0 + 4, T2X(q.T1)), y0 + Math.Max(4, q.Hgt * (float)z)); }
+    SKRect MediaRect(MediaItem m) { float x0 = T2X(m.T), y0 = W2Y(m.Y); return new(x0, y0, x0 + Math.Max(4, (float)(m.Wt * pps)), y0 + Math.Max(4, m.Hw * (float)z)); }
 
     static float HeaderH(SKRect r) => Math.Clamp(r.Height * 0.26f, 0, 22);
 
@@ -659,7 +758,7 @@ sealed partial class Stage
         float hh = HeaderH(r);
         if (r.Width < 92 || hh < 14) return SKRect.Empty;
         float right = Math.Min(r.Right, W) - 13;
-        if (right - 22 < Math.Max(r.Left, SB) + 30) return SKRect.Empty;
+        if (right - 22 < Math.Max(r.Left, 0) + 30) return SKRect.Empty;
         return new SKRect(right - 22, r.Top + (hh - 15) / 2, right, r.Top + (hh + 15) / 2);
     }
 
@@ -667,7 +766,7 @@ sealed partial class Stage
     {
         for (int i = P.Nodes.Count - 1; i >= 0; i--)
         {
-            var r = NodeRect(P.Nodes[i]); r.Inflate(3, 0);
+            var r = NodeRect(P.Nodes[i]); r.Inflate(3, 3);
             if (r.Contains(x, y)) return P.Nodes[i];
         }
         return null;
@@ -682,7 +781,72 @@ sealed partial class Stage
         float edge = Math.Min(7, r.Width / 3);
         if (x - r.Left <= edge && x - r.Left <= r.Right - x) return Mode.TrimL;
         if (r.Right - x <= edge) return Mode.TrimR;
+        if (r.Height > 26 && y >= r.Bottom - 6) return Mode.NodeHeight;
         return Mode.Move;
+    }
+
+    SpeedZone ZoneAt(float x, float y)
+    {
+        for (int i = P.Zones.Count - 1; i >= 0; i--)
+        {
+            var r = ZoneRect(P.Zones[i]); r.Inflate(3, 3);
+            if (r.Contains(x, y)) return P.Zones[i];
+        }
+        return null;
+    }
+
+    /// <summary>What a press on a zone does: header moves it, edges resize, bottom sets its height, the body edits the curve.</summary>
+    Mode ZoneMode(SpeedZone q, float x, float y)
+    {
+        var r = ZoneRect(q);
+        float edge = Math.Min(7, r.Width / 3);
+        if (x - r.Left <= edge) return Mode.ZoneL;
+        if (r.Right - x <= edge) return Mode.ZoneR;
+        if (r.Height > 26 && y >= r.Bottom - 6) return Mode.ZoneH;
+        if (y < r.Top + HeaderH(r) + 2) return Mode.ZoneMove;
+        return Mode.ZonePt;
+    }
+
+    // Curve space inside a zone: u 0..1 left to right, v -1..1 bottom to top (0.5x .. 2x).
+    static (float top, float bot) CurveBand(SKRect r) => (r.Top + HeaderH(r) + 9, r.Bottom - 10);
+    static SKPoint CurvePos(SKRect r, double u, double v) { var (t, b) = CurveBand(r); return new SKPoint(r.Left + (float)(u * r.Width), (t + b) / 2 - (float)(v / SpeedZone.MaxV) * (b - t) / 2); }
+    static (double u, double v) CurveAt(SKRect r, float x, float y)
+    {
+        var (t, b) = CurveBand(r);
+        return (Math.Clamp((x - r.Left) / Math.Max(1, r.Width), 0, 1), Math.Clamp(((t + b) / 2 - y) / Math.Max(1, (b - t) / 2) * SpeedZone.MaxV, SpeedZone.MinV, SpeedZone.MaxV));
+    }
+
+    int ZonePtAt(SpeedZone q, float x, float y)
+    {
+        var r = ZoneRect(q);
+        int best = -1; float bd = 10;
+        for (int i = 0; i < q.Pts.Count; i++)
+        {
+            var p = CurvePos(r, q.Pts[i].U, q.Pts[i].V);
+            float d = SKPoint.Distance(p, new SKPoint(x, y));
+            if (d < bd) { bd = d; best = i; }
+        }
+        return best;
+    }
+
+    /// <summary>Handle of the selected point under the mouse: -1 in, 1 out, 0 none.</summary>
+    int HandleAt(SpeedZone q, float x, float y)
+    {
+        if (q != ptZone || ptIdx < 0 || ptIdx >= q.Pts.Count) return 0;
+        var r = ZoneRect(q); var p = q.Pts[ptIdx];
+        if (ptIdx > 0 && SKPoint.Distance(CurvePos(r, p.U + p.InU, p.V + p.InV), new SKPoint(x, y)) < 8) return -1;
+        if (ptIdx < q.Pts.Count - 1 && SKPoint.Distance(CurvePos(r, p.U + p.OutU, p.V + p.OutV), new SKPoint(x, y)) < 8) return 1;
+        return 0;
+    }
+
+    MediaItem MediaAt(float x, float y)
+    {
+        for (int i = P.Media.Count - 1; i >= 0; i--)
+        {
+            var r = MediaRect(P.Media[i]); r.Inflate(3, 3);
+            if (r.Contains(x, y)) return P.Media[i];
+        }
+        return null;
     }
 
     SKRect MarkRect(Mark m)
@@ -705,7 +869,7 @@ sealed partial class Stage
     }
 
     SKRect CommentRect(Comment c) => new(T2X(c.T0), W2Y(c.Y0), T2X(c.T1), W2Y(c.Y1));
-    float CommentTitleH => (float)Math.Clamp(34 * zy, 14, 24);
+    float CommentTitleH => (float)Math.Clamp(34 * z / 6, 14, 24);
 
     /// <summary>A comment is grabbed by its title bar or its bottom-right corner; its body is plain canvas.</summary>
     Comment CommentAt(float x, float y, out bool size)
@@ -720,39 +884,6 @@ sealed partial class Stage
         return null;
     }
 
-    // Speed curve: the factor is drawn on a log scale, 1x in the middle of the node, 1.5x at the top, 2/3x at the
-    // bottom. It multiplies the node's speed, so the slider still covers the big changes and the curve the fine ones.
-    const double CurveTop = 1.5;
-    static readonly double CurveLog = Math.Log2(CurveTop);
-    static (float top, float bot) CurveBand(SKRect r) => (r.Top + HeaderH(r) + 7, r.Bottom - 9);
-    static float CurveY(SKRect r, double f) { var (t, b) = CurveBand(r); return (t + b) / 2 - (float)(Math.Log2(Math.Clamp(f, 1 / CurveTop, CurveTop)) / CurveLog) * (b - t) / 2; }
-    static double CurveF(SKRect r, float y) { var (t, b) = CurveBand(r); return Math.Clamp(Math.Pow(2, ((t + b) / 2 - y) / Math.Max(1, (b - t) / 2) * CurveLog), 1 / CurveTop, CurveTop); }
-
-    int CurveHit(Node n, SKRect r, float x, float y)
-    {
-        int best = -1; float bd = 10;
-        for (int i = 0; i < n.Curve.Count; i++)
-        {
-            float px = r.Left + (float)(n.Curve[i].U * pps), py = CurveY(r, n.Curve[i].F);
-            float d = MathF.Sqrt((px - x) * (px - x) + (py - y) * (py - y));
-            if (d < bd) { bd = d; best = i; }
-        }
-        return best;
-    }
-
-    /// <summary>The speed changed: the node keeps covering the same piece of the source, so its length follows.</summary>
-    static void Refit(Node n, double srcEnd, bool pinEnd)
-    {
-        for (int i = 0; i < (pinEnd ? 10 : 1); i++)
-        {
-            n.Len = Math.Max(0.005, n.TimeAtSrc(srcEnd));
-            if (!pinEnd || n.Curve.Count == 0) break;
-            double lo = n.Curve.Count > 1 ? n.Curve[^2].U + 1e-4 : 0;
-            n.Curve[^1] = new CurvePt(Math.Max(lo, n.Len), n.Curve[^1].F);
-        }
-        n.FadeIn = Math.Min(n.FadeIn, n.Len / 2); n.FadeOut = Math.Min(n.FadeOut, n.Len / 2);
-    }
-
     // ---------- graph interaction ----------
 
     bool overUi;
@@ -760,7 +891,8 @@ sealed partial class Stage
     void GraphInput()
     {
         bool free = !overUi && ui.Active == null && !settings && !help;
-        hover = null; hoverZone = Mode.None; hoverMute = false; hoverMark = null; hoverC = null; hoverCSize = false; hoverPt = -1;
+        hover = null; hoverZone = Mode.None; hoverMute = false; hoverMark = null; hoverC = null; hoverCSize = false;
+        hoverZ = null; hoverPt = -1; hoverM = null; hoverZMode = Mode.None; hoverMMode = Mode.None;
         if (mode == Mode.None)
         {
             if (!free) return;
@@ -769,36 +901,35 @@ sealed partial class Stage
                 hover = NodeAt(mx, my);
                 if (hover != null)
                 {
-                    var hr = NodeRect(hover);
                     hoverZone = Zone(hover, mx, my);
-                    hoverMute = hoverZone == Mode.Move && MuteRect(hr).Contains(mx, my);
-                    if (curveMode && hoverZone == Mode.Move && my >= hr.Top + HeaderH(hr)) hoverPt = CurveHit(hover, hr, mx, my);
+                    hoverMute = hoverZone == Mode.Move && MuteRect(NodeRect(hover)).Contains(mx, my);
+                }
+                else if ((hoverZ = ZoneAt(mx, my)) != null)
+                {
+                    hoverZMode = ZoneMode(hoverZ, mx, my);
+                    if (hoverZMode == Mode.ZonePt) { hoverPt = ZonePtAt(hoverZ, mx, my); if (HandleAt(hoverZ, mx, my) != 0) hoverZMode = Mode.ZoneHandle; }
+                }
+                else if ((hoverM = MediaAt(mx, my)) != null)
+                {
+                    var r = MediaRect(hoverM);
+                    hoverMMode = mx >= r.Right - 14 && my >= r.Bottom - 14 ? Mode.MediaSize : Mode.MediaMove;
                 }
                 else hoverC = CommentAt(mx, my, out hoverCSize);
             }
             else hoverMark = MarkAt(mx, my);
             if (wheel != 0 || wheelX != 0)
             {
-                if (ctrl) ZoomY(wheel, my);
-                else if (shift) { camT -= wheel * 90 / pps; fly = false; }
-                else if (alt) { camY -= wheel * 60 / zy; fly = false; }
-                else { if (wheel != 0) ZoomX(wheel, mx); if (wheelX != 0) { camT -= wheelX * 90 / pps; fly = false; } }
+                // Like a node editor: the wheel zooms both axes around the cursor; Shift / Ctrl scroll instead.
+                if (shift) { camT -= wheel * 90 / pps; fly = false; }
+                else if (ctrl || alt) { camY -= wheel * 60 / z; fly = false; }
+                else { if (wheel != 0) Zoom(wheel, mx, my); if (wheelX != 0) { camT -= wheelX * 90 / pps; fly = false; } }
             }
-            if (rPressed && hoverPt >= 0)
+            if (rPressed || mPressed)
             {
-                // Right click on a curve point removes it.
-                P.Push();
-                double srcEnd = hover.SrcAt(hover.Len);
-                bool pin = hover.Curve[^1].U >= hover.Len - 1e-6 && hoverPt != hover.Curve.Count - 1;
-                hover.Curve.RemoveAt(hoverPt);
-                TidyCurve(hover);
-                Refit(hover, srcEnd, pin && hover.HasCurve);
-                Changed(true);
-            }
-            else if (rPressed || mPressed)
-            {
-                mode = Mode.Pan; panButton = rPressed ? 1 : 2; panX = mx; panY = my; velT = velY = 0; fly = false;
-                tgtPps = pps; tgtZy = zy;
+                mode = Mode.Pan; panButton = rPressed ? 1 : 2; panX = downX = mx; panY = downY = my; velT = velY = 0; fly = false; rMoved = false;
+                tgtZ = z;
+                // A right click that does not drag opens the controls of what is under it.
+                rTarget = rPressed && my > RulerH ? (object)hover ?? hoverZ : null;
             }
             else if (ui.Pressed) BeginLeft();
             return;
@@ -810,10 +941,15 @@ sealed partial class Stage
             case Mode.Pan:
             {
                 float dx = mx - panX, dy = my - panY; panX = mx; panY = my;
-                camT -= dx / pps; camY -= dy / zy;
+                camT -= dx / pps; camY -= dy / z;
+                if (Math.Abs(mx - downX) > 4 || Math.Abs(my - downY) > 4) rMoved = true;
                 // Smoothed velocity for the fling when the button goes up.
                 velT = velT * 0.7f + dx / dt * 0.3f; velY = velY * 0.7f + dy / dt * 0.3f;
-                if (panButton == 1 ? rReleased : mReleased) mode = Mode.None;
+                if (panButton == 1 ? rReleased : mReleased)
+                {
+                    mode = Mode.None;
+                    if (panButton == 1 && !rMoved) { velT = velY = 0; OpenCtx(rTarget); }
+                }
                 return;
             }
             case Mode.Scrub: Seek(Snap(X2T(mx), null, false, false)); break;
@@ -831,6 +967,8 @@ sealed partial class Stage
                 {
                     var r = SKRect.Create(Math.Min(mx, T2X(mqT)), Math.Min(my, W2Y(mqY)), Math.Abs(mx - T2X(mqT)), Math.Abs(my - W2Y(mqY)));
                     foreach (var n in P.Nodes) n.Selected = baseSel.Contains(n) || NodeRect(n).IntersectsWith(r);
+                    foreach (var q in P.Zones) q.Selected = ZoneRect(q).IntersectsWith(r);
+                    foreach (var m in P.Media) m.Selected = MediaRect(m).IntersectsWith(r);
                 }
                 break;
             case Mode.Move: if (moved) DoMove(); break;
@@ -839,12 +977,8 @@ sealed partial class Stage
                 {
                     Undoable();
                     // Always computed from the state at the press, so the edge follows the mouse exactly.
-                    grab.Curve = new List<CurvePt>(oCurve); grab.SrcStart = oSrc; grab.Pos = oPos; grab.Len = oLen;
-                    double f0 = grab.HasCurve ? grab.Curve[0].F : 1;
-                    double d = Math.Clamp(Snap(X2T(mx) - grabOff, grab) - oPos, Math.Max(-oSrc / (grab.Rate * f0), -oPos), oLen - 0.005);
-                    double src = Math.Max(0, grab.SrcAt(d));
-                    grab.ShiftCurve(d);
-                    grab.Pos = oPos + d; grab.Len = oLen - d; grab.SrcStart = src; grab.Whole = false;
+                    double d = Math.Clamp(Snap(X2T(mx) - grabOff, grab) - oPos, Math.Max(-oSrc / grab.Rate, -oPos), oLen - 0.005);
+                    grab.Pos = oPos + d; grab.Len = oLen - d; grab.SrcStart = oSrc + d * grab.Rate; grab.Whole = false;
                     ClampFades(); Changed(true);
                 }
                 break;
@@ -852,7 +986,6 @@ sealed partial class Stage
                 if (moved)
                 {
                     Undoable();
-                    grab.Curve = new List<CurvePt>(oCurve);
                     grab.Len = Math.Clamp(Snap(X2T(mx) - grabOff, grab) - grab.Pos, 0.005, grab.MaxLen); grab.Whole = false;
                     ClampFades(); Changed(true);
                 }
@@ -863,25 +996,15 @@ sealed partial class Stage
             case Mode.FadeOut:
                 if (moved) { Undoable(); grab.FadeOut = Math.Clamp(grab.End - X2T(mx), 0, grab.Len - grab.FadeIn); Changed(true); }
                 break;
-            case Mode.Curve:
+            case Mode.NodeHeight:
                 if (moved)
                 {
-                    var pts = grab.Curve; var p = pts[curveIdx];
-                    var r = NodeRect(grab);
-                    double u = p.U;
-                    if (!pinStart && !pinEnd)
-                    {
-                        double lo = curveIdx > 0 ? pts[curveIdx - 1].U + 1e-4 : 0, hi = curveIdx < pts.Count - 1 ? pts[curveIdx + 1].U - 1e-4 : grab.Len;
-                        u = Math.Clamp(X2T(mx) - grab.Pos, lo, Math.Max(lo, hi));
-                    }
-                    double f = CurveF(r, my);
-                    if (!shift) f = Math.Abs(my - CurveY(r, 1)) < 5 ? 1 : Math.Round(f * 100) / 100;
-                    if (u != p.U || f != p.F)
-                    {
-                        pts[curveIdx] = new CurvePt(u, f);
-                        Refit(grab, curveSrcEnd, endPinned);
-                        Changed(true);
-                    }
+                    Undoable("height");
+                    float hh = oHgt + (my - downY) / (float)z;
+                    if (!shift) hh = MathF.Round(hh / (RowSnap / 3)) * (RowSnap / 3);
+                    float nh = Math.Clamp(hh, Node.MinH, Node.MaxH);
+                    foreach (var n in P.Nodes) if (n == grab || (n.Selected && grab.Selected)) n.Hgt = nh;
+                    P.Touch();
                 }
                 break;
             case Mode.CommentMove:
@@ -894,7 +1017,9 @@ sealed partial class Stage
                     if (!shift) dY = MathF.Round(dY / RowSnap) * RowSnap;
                     grabC.T0 = cT0 + dT; grabC.T1 = cT1 + dT; grabC.Y0 = cY0 + dY; grabC.Y1 = cY1 + dY;
                     foreach (var (n, pos, y) in origs) { n.Pos = pos + dT; n.Y = y + dY; }
-                    if (origs.Count > 0) Changed(true); else P.Touch();
+                    foreach (var (q, t0, y) in zOrigs) { double l = q.Len; q.T0 = t0 + dT; q.T1 = q.T0 + l; q.Y = y + dY; }
+                    foreach (var (m, t, y) in mOrigs) { m.T = t + dT; m.Y = y + dY; }
+                    if (origs.Count > 0 || zOrigs.Count > 0) Changed(true); else P.Touch();
                 }
                 break;
             case Mode.CommentSize:
@@ -902,7 +1027,95 @@ sealed partial class Stage
                 {
                     Undoable();
                     grabC.T1 = Math.Max(grabC.T0 + 60 / pps, X2T(mx) + grabOff);
-                    grabC.Y1 = Math.Max(grabC.Y0 + 60, (float)Y2W(my) + grabOffY);
+                    grabC.Y1 = Math.Max(grabC.Y0 + 60 / (float)z, (float)Y2W(my) + grabOffY);
+                    P.Touch();
+                }
+                break;
+            case Mode.ZoneMove:
+                if (moved)
+                {
+                    Undoable();
+                    // Snaps by either edge, like a node.
+                    double len = zT1 - zT0, raw = X2T(mx) - grabOff, t0 = Snap(raw, null);
+                    if (t0 == raw) { double te = Snap(raw + len, null); t0 = te - len; }
+                    t0 = Math.Max(0, t0);
+                    float ny = (float)Y2W(my) - grabOffY;
+                    if (!shift) ny = MathF.Round(ny / RowSnap) * RowSnap;
+                    grabZ.T0 = t0; grabZ.T1 = t0 + (zT1 - zT0); grabZ.Y = ny;
+                    Changed(true);
+                }
+                break;
+            case Mode.ZoneL:
+                if (moved) { Undoable(); grabZ.T0 = Math.Clamp(Snap(X2T(mx), null), 0, zT1 - 0.05); Changed(true); }
+                break;
+            case Mode.ZoneR:
+                if (moved) { Undoable(); grabZ.T1 = Math.Max(zT0 + 0.05, Snap(X2T(mx), null)); Changed(true); }
+                break;
+            case Mode.ZoneH:
+                if (moved) { Undoable(); grabZ.Hgt = Math.Clamp(zH + (my - downY) / (float)z, 60, 900); P.Touch(); }
+                break;
+            case Mode.ZonePt:
+                if (moved && ptIdx >= 0 && ptIdx < grabZ.Pts.Count)
+                {
+                    Undoable();
+                    var r = ZoneRect(grabZ);
+                    var (u, v) = CurveAt(r, mx, my);
+                    var pts = grabZ.Pts; var p = pts[ptIdx];
+                    double lo = ptIdx > 0 ? pts[ptIdx - 1].U + 0.002 : 0, hi = ptIdx < pts.Count - 1 ? pts[ptIdx + 1].U - 0.002 : 1;
+                    p.U = Math.Clamp(u, lo, Math.Max(lo, hi));
+                    // Snaps to 1x unless Shift is held.
+                    if (!shift && Math.Abs(v) < 0.04) v = 0;
+                    p.V = v;
+                    pts[ptIdx] = p;
+                    grabZ.Smooth();
+                    Changed(true);
+                }
+                break;
+            case Mode.ZoneHandle:
+                if (moved)
+                {
+                    Undoable();
+                    var r = ZoneRect(grabZ);
+                    var (u, v) = CurveAt(r, mx, my);
+                    var pts = grabZ.Pts; var p = pts[ptIdx];
+                    double du = u - p.U, dv = v - p.V;
+                    double oLenH = handleSide < 0 ? Math.Sqrt(p.OutU * p.OutU + p.OutV * p.OutV) : Math.Sqrt(p.InU * p.InU + p.InV * p.InV);
+                    if (handleSide < 0) { p.InU = Math.Min(0, du); p.InV = dv; } else { p.OutU = Math.Max(0, du); p.OutV = dv; }
+                    p.Auto = false;
+                    if (!alt)
+                    {
+                        // The opposite handle mirrors the direction (keeps its own length); Alt breaks the tangent.
+                        double dl = Math.Max(1e-9, Math.Sqrt(du * du + dv * dv));
+                        if (oLenH < 1e-6) oLenH = dl;
+                        if (handleSide < 0) { p.OutU = -du / dl * oLenH; p.OutV = -dv / dl * oLenH; }
+                        else { p.InU = -du / dl * oLenH; p.InV = -dv / dl * oLenH; }
+                    }
+                    pts[ptIdx] = p;
+                    grabZ.Smooth();
+                    Changed(true);
+                }
+                break;
+            case Mode.MediaMove:
+                if (moved)
+                {
+                    Undoable();
+                    double dT = X2T(mx) - grabOff - mT;
+                    float dY = (float)Y2W(my) - grabOffY - mY;
+                    if (!shift) dY = MathF.Round((mY + dY) / RowSnap) * RowSnap - mY;
+                    foreach (var (m, t, y) in mOrigs) { m.T = Math.Max(0, t + dT); m.Y = y + dY; }
+                    P.Touch();
+                }
+                break;
+            case Mode.MediaSize:
+                if (moved)
+                {
+                    Undoable();
+                    // The corner keeps the picture's aspect ratio; whichever axis the mouse went further along wins.
+                    double asp = mWt * TS / mHw;
+                    float nh = Math.Max(30, mHw + (my - downY) / (float)z);
+                    double nwFromX = Math.Max(30 / TS, mWt + (mx - downX) / pps);
+                    if (nwFromX * TS / asp > nh) nh = (float)(nwFromX * TS / asp);
+                    grabM.Hw = nh; grabM.Wt = nh * asp / TS;
                     P.Touch();
                 }
                 break;
@@ -913,22 +1126,31 @@ sealed partial class Stage
         // Button up: finish the gesture.
         if (!moved)
         {
-            if (mode == Mode.Marquee) { if (!baseShift) ClearSelection(); Seek(Snap(X2T(mx), null, false, false)); }
+            if (mode == Mode.Marquee) { if (!baseShift) ClearSelection(); Seek(Snap(X2T(mx), null, false, false)); ctx = null; volOpen = false; }
             else if (mode == Mode.Move && !ctrl && !shift) { foreach (var n in P.Nodes) n.Selected = n == grab; }
             else if (mode == Mode.Note) Seek(grabMark.T);
         }
-        if (mode == Mode.Curve) { if (TidyCurve(grab)) { Refit(grab, curveSrcEnd, false); Changed(true); } }
+        if (mode is Mode.NodeHeight or Mode.ZoneH && moved) Changed(false);
         if (mode == Mode.Note) P.Marks.Sort((a, b) => a.T.CompareTo(b.T));
         snapLine = double.NaN;
-        mode = Mode.None; grab = null; grabMark = null; grabC = null; curveIdx = -1;
+        mode = Mode.None; grab = null; grabMark = null; grabC = null; grabZ = null; grabM = null;
     }
 
-    /// <summary>A curve that no longer bends anything is dropped, so the node goes back to plain playback.</summary>
-    static bool TidyCurve(Node n)
+    void OpenCtx(object target)
     {
-        if (n.Curve.Count == 0) return false;
-        if (n.Curve.All(p => Math.Abs(p.F - 1) < 1e-9)) { n.Curve.Clear(); return true; }
-        return false;
+        volOpen = false;
+        if (target == null) { ctx = null; return; }
+        ctx = target;
+        if (target is Node n && !n.Selected) { ClearSelection(); n.Selected = true; }
+        if (target is SpeedZone q) { foreach (var s in P.Nodes) s.Selected = false; foreach (var o in P.Zones) o.Selected = o == q; }
+        // The panel opens above the dock: if it would cover what it controls, glide the canvas up.
+        var r = target is Node tn ? NodeRect(tn) : target is SpeedZone tz ? ZoneRect(tz) : SKRect.Empty;
+        float limit = H - 16 - DockH - 10 - 112 - 14;
+        if (!r.IsEmpty && r.Bottom > limit)
+        {
+            float shiftPx = Math.Min(r.Bottom - limit, Math.Max(0, r.Top - (RulerH + 20)));
+            if (shiftPx > 1) { flyT = camT; flyY = camY + shiftPx / z; tgtZ = z; fly = true; }
+        }
     }
 
     void Undoable(string tag = null) { if (!pushed) { P.Push(tag); pushed = true; } }
@@ -971,18 +1193,26 @@ sealed partial class Stage
         var n = NodeAt(mx, my);
         if (n == null)
         {
+            var q = ZoneAt(mx, my);
+            if (q != null) { BeginZone(q); return; }
+            var m = MediaAt(mx, my);
+            if (m != null) { BeginMedia(m); return; }
             var cm = CommentAt(mx, my, out bool size);
             if (cm != null)
             {
                 ClearSelection(); selComment = cm;
                 if (!size && ui.Double) { BeginEdit(cm, cm.Text); return; }
                 grabC = cm; cT0 = cm.T0; cT1 = cm.T1; cY0 = cm.Y0; cY1 = cm.Y1;
-                origs.Clear();
+                origs.Clear(); zOrigs.Clear(); mOrigs.Clear();
                 if (size) { mode = Mode.CommentSize; grabOff = cm.T1 - X2T(mx); grabOffY = cm.Y1 - (float)Y2W(my); return; }
                 mode = Mode.CommentMove; grabOff = X2T(mx) - cm.T0; grabOffY = (float)Y2W(my) - cm.Y0;
                 // Everything that sits inside the frame travels with it.
                 foreach (var s in P.Nodes)
-                    if (s.Pos >= cm.T0 - 1e-9 && s.End <= cm.T1 + 1e-9 && s.Y >= cm.Y0 - 0.5f && s.Y + Node.H <= cm.Y1 + 0.5f) origs.Add((s, s.Pos, s.Y));
+                    if (s.Pos >= cm.T0 - 1e-9 && s.End <= cm.T1 + 1e-9 && s.Y >= cm.Y0 - 0.5f && s.Bottom <= cm.Y1 + 0.5f) origs.Add((s, s.Pos, s.Y));
+                foreach (var s in P.Zones)
+                    if (s.T0 >= cm.T0 - 1e-9 && s.T1 <= cm.T1 + 1e-9 && s.Y >= cm.Y0 - 0.5f && s.Bottom <= cm.Y1 + 0.5f) zOrigs.Add((s, s.T0, s.Y));
+                foreach (var s in P.Media)
+                    if (s.T >= cm.T0 - 1e-9 && s.T + s.Wt <= cm.T1 + 1e-9 && s.Y >= cm.Y0 - 0.5f && s.Y + s.Hw <= cm.Y1 + 0.5f) mOrigs.Add((s, s.T, s.Y));
                 return;
             }
             selMark = null; selComment = null;
@@ -991,7 +1221,9 @@ sealed partial class Stage
             if (baseShift) foreach (var s in P.Nodes) if (s.Selected) baseSel.Add(s);
             return;
         }
-        selMark = null; selComment = null;
+        selMark = null; selComment = null; ptZone = null; ptIdx = -1;
+        foreach (var o in P.Zones) o.Selected = false;
+        foreach (var o in P.Media) o.Selected = false;
         var r = NodeRect(n);
         var zone = Zone(n, mx, my);
         bool header = my < r.Top + HeaderH(r);
@@ -1002,22 +1234,20 @@ sealed partial class Stage
         }
         if (ui.Double && zone == Mode.Move)
         {
-            if (header) { foreach (var s in P.Nodes) s.Selected = s == n; BeginEdit(n, n.Name); return; }
-            if (!curveMode)
-            {
-                // Double click on the body: put the markers around this node.
-                P.Push(); P.Start = n.Pos; P.EndMark = n.End; Changed(false);
-                Toast("markers set to this node");
-                return;
-            }
+            if (header) { foreach (var s in P.Nodes) s.Selected = s == n; ctx = n; BeginEdit(n, n.Name); return; }
+            // Double click on the body: put the markers around this node.
+            P.Push(); P.Start = n.Pos; P.EndMark = n.End; Changed(false);
+            Toast("markers set to this node");
+            return;
         }
         if (ctrl || shift) { n.Selected = !n.Selected; if (!n.Selected) return; }
         else if (!n.Selected) { foreach (var s in P.Nodes) s.Selected = false; n.Selected = true; }
+        if (ctx is Node && ctx != n) ctx = n;
+        if (ctx is SpeedZone) ctx = null;
         // Bring to front so it draws and hit-tests above its neighbours.
         P.Nodes.Remove(n); P.Nodes.Add(n);
 
-        grab = n; oPos = n.Pos; oLen = n.Len; oSrc = n.SrcStart; oCurve = new List<CurvePt>(n.Curve);
-        if (curveMode && zone == Mode.Move && !header && n.Clip.Ready) { BeginCurve(n, r); return; }
+        grab = n; oPos = n.Pos; oLen = n.Len; oSrc = n.SrcStart; oHgt = n.Hgt;
         mode = zone;
         grabOff = mode == Mode.TrimR ? X2T(mx) - n.End : X2T(mx) - n.Pos;
         grabOffY = (float)Y2W(my) - n.Y;
@@ -1025,35 +1255,59 @@ sealed partial class Stage
         foreach (var s in P.Nodes) if (s.Selected) origs.Add((s, s.Pos, s.Y));
     }
 
-    void BeginCurve(Node n, SKRect r)
+    void BeginZone(SpeedZone q)
     {
-        P.Push(); pushed = true;
-        curveSrcEnd = n.SrcAt(n.Len);
-        // The first touch gives the node a flat curve with a point at each end.
-        if (n.Curve.Count == 0) { n.Curve.Add(new CurvePt(0, 1)); n.Curve.Add(new CurvePt(n.Len, 1)); }
-        int idx = CurveHit(n, r, mx, my);
-        endPinned = n.Curve[^1].U >= n.Len - 1e-6;
-        if (idx >= 0 && ui.Double)
+        foreach (var s in P.Nodes) s.Selected = false;
+        foreach (var s in P.Media) s.Selected = false;
+        selMark = null; selComment = null;
+        foreach (var s in P.Zones) s.Selected = s == q;
+        if (ctx != null && ctx != q) ctx = ctx is SpeedZone ? q : null;
+        if (ptZone != q) { ptZone = q; ptIdx = -1; }
+        P.Zones.Remove(q); P.Zones.Add(q);
+        grabZ = q; zT0 = q.T0; zT1 = q.T1; zH = q.Hgt;
+        mode = ZoneMode(q, mx, my);
+        grabOff = X2T(mx) - q.T0; grabOffY = (float)Y2W(my) - q.Y;
+        if (mode != Mode.ZonePt) return;
+
+        // The body edits the curve, never moves the zone (that is what the header is for).
+        int h = HandleAt(q, mx, my);
+        if (h != 0) { mode = Mode.ZoneHandle; handleSide = h; return; }
+        int i = ZonePtAt(q, mx, my);
+        if (i >= 0 && ui.Double)
         {
-            bool last = idx == n.Curve.Count - 1;
-            n.Curve.RemoveAt(idx);
-            TidyCurve(n);
-            Refit(n, curveSrcEnd, endPinned && !last && n.HasCurve);
-            Changed(true);
-            grab = null;
+            // Double click removes a point (a zone keeps at least two).
+            if (q.Pts.Count > 2) { P.Push(); q.Pts.RemoveAt(i); q.Smooth(); Changed(true); }
+            ptIdx = -1; mode = Mode.None; grabZ = null;
             return;
         }
-        if (idx < 0)
+        if (i < 0)
         {
-            double u = Math.Clamp(X2T(mx) - n.Pos, 0, n.Len);
-            idx = n.Curve.FindIndex(p => p.U > u);
-            if (idx < 0) idx = n.Curve.Count;
-            n.Curve.Insert(idx, new CurvePt(u, n.Factor(u)));
+            // A click on the curve's empty space adds a point there and drags it right away.
+            P.Push(); pushed = true;
+            var (u, v) = CurveAt(ZoneRect(q), mx, my);
+            i = q.Pts.FindIndex(p => p.U > u);
+            if (i < 0) i = q.Pts.Count;
+            q.Pts.Insert(i, new ZPt(u, v));
+            q.Smooth();
+            Changed(true);
         }
-        pinStart = idx == 0 && n.Curve[0].U <= 1e-9;
-        pinEnd = idx == n.Curve.Count - 1 && endPinned;
-        mode = Mode.Curve; curveIdx = idx;
-        Changed(true);
+        ptIdx = i;
+    }
+
+    void BeginMedia(MediaItem m)
+    {
+        foreach (var s in P.Nodes) s.Selected = false;
+        foreach (var s in P.Zones) s.Selected = false;
+        selMark = null; selComment = null; ptZone = null; ptIdx = -1; ctx = null;
+        if (!m.Selected && !ctrl && !shift) foreach (var s in P.Media) s.Selected = false;
+        m.Selected = true;
+        P.Media.Remove(m); P.Media.Add(m);
+        grabM = m; mT = m.T; mY = m.Y; mWt = m.Wt; mHw = m.Hw;
+        var r = MediaRect(m);
+        mode = mx >= r.Right - 14 && my >= r.Bottom - 14 ? Mode.MediaSize : Mode.MediaMove;
+        grabOff = X2T(mx) - m.T; grabOffY = (float)Y2W(my) - m.Y;
+        mOrigs.Clear();
+        foreach (var s in P.Media) if (s.Selected) mOrigs.Add((s, s.T, s.Y));
     }
 
     void DoMove()
@@ -1144,8 +1398,12 @@ sealed partial class Stage
         if (rates.Count == 1 && Math.Abs(rates[0] - 1) > 1e-4) name += "_" + rates[0].ToString("0.##") + "x";
         var semis = P.Nodes.Select(n => n.Semis).Distinct().ToList();
         if (semis.Count == 1 && semis[0] != 0) name += "_" + semis[0].ToString("+0;-0") + "st";
+        if (P.FrozenZones().Length > 0) name += "_zoned";
         return name;
     }
+
+    /// <summary>Length of the result in seconds: start..end through the speed zones.</summary>
+    double ResultLen => SpeedZone.PlayTime(P.FrozenZones(), P.Start, P.End);
 
     /// <summary>Renders start..end with everything applied into the export folder and returns the file path.</summary>
     public string ExportFile()
@@ -1181,7 +1439,7 @@ sealed partial class Stage
 
     string RenderStats()
     {
-        double len = P.End - P.Start;
+        double len = ResultLen;
         return lastTook > 0 ? $"{Th.Time(len, 1)} rendered in {lastTook * 1000:0} ms · {len / lastTook:0}× realtime" : "";
     }
 
@@ -1264,7 +1522,7 @@ sealed partial class Stage
         });
     }
 
-    /// <summary>"downloading 42% · 6.9 / 16.4 MB · 310 KB/s"</summary>
+    /// <summary>"42% · 6.9 / 16.4 MB · 310 KB/s"</summary>
     static string DownloadText()
     {
         long tot = Updater.Total, got = Math.Min(tot, Interlocked.Read(ref Updater.Got));
@@ -1279,7 +1537,7 @@ sealed partial class Stage
 
     // ---------- test hooks ----------
 
-    public bool Idle => loading.Count == 0 && pending.Count == 0;
+    public bool Idle => loading.Count == 0 && pending.Count == 0 && P.Media.All(m => !m.Asset.Loading);
     /// <summary>Times the background visualiser alone: n updates + draws onto c (w x h). Returns ms per frame.</summary>
     public double BenchFft(SKCanvas c, float w, float h, int n)
     {
@@ -1298,16 +1556,25 @@ sealed partial class Stage
     public void Press(Key k, bool ctrl = false) { this.ctrl = ctrl; shift = alt = false; OnKey(k); this.ctrl = false; }
     public void Type(string s) => TypeText(s);
     public void OpenSettings() => settings = true;
+    public void OpenControls(object target) => OpenCtx(target);
+    public void OpenVolume(bool on) => volOpen = on;
+    public object Ctx => ctx;
+    public void AddMediaAt(string path, double t, float wy) => AddMedia(path, t, wy);
     /// <summary>Shows the download UI with made-up numbers (screenshots only).</summary>
     public void FakeDownload(bool on) { downloading = on; update = on ? new Updater.Info(new Version(9, 9, 9), null, null, null) : null; Updater.Total = 16_400_000; Updater.Got = 6_900_000; Updater.Speed = 310_000; }
-    public void SetCurveMode(bool on) => curveMode = on;
     public float ScreenX(double t) => T2X(t);
     public float ScreenY(double wy) => W2Y(wy);
     public double Pps => pps;
+    public double ZoomLevel => z;
     /// <summary>Feed one pointer event and run a frame, as the window would.</summary>
-    public void Mouse(SKCanvas c, float w, float h, InKind kind, float x, float y, int button = 0, int clicks = 1)
+    public void Mouse(SKCanvas c, float w, float h, InKind kind, float x, float y, int button = 0, int clicks = 1, bool shiftKey = false)
     {
-        queue.Enqueue(new In { Kind = kind, X = x, Y = y, Button = button, Clicks = clicks });
+        queue.Enqueue(new In { Kind = kind, X = x, Y = y, Button = button, Clicks = clicks, Shift = shiftKey });
+        Frame(c, w, h);
+    }
+    public void Wheel(SKCanvas c, float w, float h, float x, float y, float dy)
+    {
+        queue.Enqueue(new In { Kind = InKind.Wheel, X = x, Y = y, DY = dy });
         Frame(c, w, h);
     }
 
@@ -1316,14 +1583,18 @@ sealed partial class Stage
     void UpdateTitle()
     {
         int ck = 0;
-        if (mode == Mode.Pan || mode == Mode.CommentMove) ck = 3;
-        else if (mode is Mode.TrimL or Mode.TrimR or Mode.MarkA or Mode.MarkB or Mode.Note) ck = 1;
-        else if (mode is Mode.FadeIn or Mode.FadeOut or Mode.Curve) ck = 2;
-        else if (mode == Mode.CommentSize) ck = 5;
+        if (mode == Mode.Pan && rMoved || mode is Mode.CommentMove or Mode.ZoneMove or Mode.MediaMove) ck = 3;
+        else if (mode is Mode.TrimL or Mode.TrimR or Mode.MarkA or Mode.MarkB or Mode.Note or Mode.ZoneL or Mode.ZoneR) ck = 1;
+        else if (mode is Mode.FadeIn or Mode.FadeOut or Mode.ZonePt or Mode.ZoneHandle) ck = 2;
+        else if (mode is Mode.CommentSize or Mode.MediaSize) ck = 5;
+        else if (mode is Mode.NodeHeight or Mode.ZoneH) ck = 6;
         else if (mode == Mode.None && !overUi && !settings && !help)
         {
-            if (hoverZone is Mode.TrimL or Mode.TrimR) ck = 1;
-            else if (hoverZone is Mode.FadeIn or Mode.FadeOut || hoverMute || hoverPt >= 0) ck = 2;
+            if (hoverZone is Mode.TrimL or Mode.TrimR || hoverZMode is Mode.ZoneL or Mode.ZoneR) ck = 1;
+            else if (hoverZone == Mode.NodeHeight || hoverZMode == Mode.ZoneH) ck = 6;
+            else if (hoverZone is Mode.FadeIn or Mode.FadeOut || hoverMute || hoverZMode is Mode.ZonePt or Mode.ZoneHandle) ck = 2;
+            else if (hoverZMode == Mode.ZoneMove || hoverMMode == Mode.MediaMove) ck = 3;
+            else if (hoverMMode == Mode.MediaSize) ck = 5;
             else if (hoverMark != null) ck = 2;
             else if (hoverC != null) ck = hoverCSize ? 5 : 3;
             else if (my <= RulerH && P.Nodes.Count > 0 && (Math.Abs(mx - T2X(P.Start)) <= 9 || Math.Abs(mx - T2X(P.End)) <= 9)) ck = 1;
@@ -1343,7 +1614,7 @@ sealed partial class Stage
         string t = "Chop";
         if (P.Nodes.Count > 0)
         {
-            t += $" — {P.Nodes.Count} node{(P.Nodes.Count == 1 ? "" : "s")} · {Th.Time(P.End - P.Start, 2)} · {P.Rate} Hz";
+            t += $" — {P.Nodes.Count} node{(P.Nodes.Count == 1 ? "" : "s")} · {Th.Time(ResultLen, 2)} · {P.Rate} Hz";
             if (loading.Count > 0)
             {
                 double dec = loading.Sum(c => c.Rate > 0 ? c.Decoded / (double)c.Rate : 0), tot = Math.Max(0.001, loading.Sum(c => c.Seconds));

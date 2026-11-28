@@ -203,7 +203,7 @@ sealed class Surface : Control, IHost
             float w = (float)EffectiveSize.X, h = (float)EffectiveSize.Y;
             if (w <= 0 || h <= 0) return;
             long t0 = Stopwatch.GetTimestamp();
-            bool more = s.Stage.Frame(lease.SkCanvas, w, h, lease.GrContext);
+            bool more = s.Stage.Frame(lease.SkCanvas, w, h, lease.GrContext, lease.SkSurface);
             if (DumpPath != null && GpuSync && lease.GrContext != null) lease.GrContext.Flush(true, true); // wait for the GPU: frame cost incl. GPU
             if (DumpPath != null) { long dtk = Stopwatch.GetTimestamp() - t0; s.StageTicks += dtk; if (s.autoStarted && s.frameMs.Count < 100000) s.frameMs.Add(dtk * 1000.0 / Stopwatch.Frequency); if (AutoPlay && !s.autoStarted && s.Stage.P.Nodes.Count > 0 && s.Stage.Idle) { s.autoStarted = true; s.Stage.TogglePlay(); s.StageTicks = 0; s.frameMs.Clear(); s.frames = 0; s.up.Restart(); } }
             if (s.Dump(lease)) more = true;
@@ -312,7 +312,7 @@ sealed class Surface : Control, IHost
 
     static void Ui(Action a) => Dispatcher.UIThread.Post(a);
 
-    static readonly Cursor[] Cursors = { new(StandardCursorType.Arrow), new(StandardCursorType.SizeWestEast), new(StandardCursorType.Hand), new(StandardCursorType.SizeAll), new(StandardCursorType.Ibeam), new(StandardCursorType.BottomRightCorner) };
+    static readonly Cursor[] Cursors = { new(StandardCursorType.Arrow), new(StandardCursorType.SizeWestEast), new(StandardCursorType.Hand), new(StandardCursorType.SizeAll), new(StandardCursorType.Ibeam), new(StandardCursorType.BottomRightCorner), new(StandardCursorType.SizeNorthSouth) };
     public void SetCursor(int kind) => Ui(() => Cursor = Cursors[kind]);
 
     public void Title(string s) => Ui(() => window.Title = s);
@@ -358,7 +358,7 @@ sealed class Surface : Control, IHost
 
     public void PickFiles(Action<string[]> done) => Ui(async () =>
     {
-        var r = await window.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Add audio", AllowMultiple = true });
+        var r = await window.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Add audio, images or video", AllowMultiple = true });
         var f = r.Select(x => x.TryGetLocalPath()).Where(x => x != null).ToArray();
         if (f.Length > 0) done(f);
     });
@@ -394,14 +394,14 @@ static class Tests
     static void Run(Stage s, SKSurface surf, double sec)
     {
         var sw = Stopwatch.StartNew();
-        while (sw.Elapsed.TotalSeconds < sec) { s.Frame(surf.Canvas, W, H); Thread.Sleep(4); }
+        while (sw.Elapsed.TotalSeconds < sec) { s.Frame(surf.Canvas, W, H, null, surf); Thread.Sleep(4); }
     }
 
     static void WaitLoaded(Stage s, SKSurface surf)
     {
         for (int i = 0; i < 20000; i++)
         {
-            s.Frame(surf.Canvas, W, H);
+            s.Frame(surf.Canvas, W, H, null, surf);
             if (s.P.Nodes.Count > 0 && s.P.Nodes.All(n => !n.Clip.Loading) && s.Idle) return;
             Thread.Sleep(2);
         }
@@ -437,7 +437,7 @@ static class Tests
         var host = new NoHost();
         var s = new Stage { Host = host, TestMode = true };
         var p = s.P;
-        s.Frame(surf.Canvas, W, H);
+        s.Frame(surf.Canvas, W, H, null, surf);
         s.DropFiles(new[] { files[0] }, 300, 300, false);
         Line($"dropped: node length right after the drop {p.Nodes[0].Len:0.000} s (decoder still running: {p.Nodes[0].Clip.Loading})");
         WaitLoaded(s, surf);
@@ -450,24 +450,31 @@ static class Tests
         Line("keep pitch 1.25: " + Dur(s.ExportFile()) + " · " + s.Stats);
         s.TestApply(n => { n.SetRate(1); n.KeepPitch = false; }, true);
 
-        // Speed curve: a ramp from 1x to 1.2x over the original length. The node must end where the
-        // integral of the speed has covered the whole source, and both engines must render that length.
-        s.TestApply(n => { n.Curve.Add(new CurvePt(0, 1)); n.Curve.Add(new CurvePt(n.Len, 1.2)); n.FitLen(); }, true);
-        Line($"curve 1x -> 1.2x: node {p.Nodes[0].Len:0.000} s (expect {full * (Math.Sqrt(1.4) - 1) / 0.2:0.000}); " + Dur(s.ExportFile()) + " · " + s.Stats);
-        s.TestApply(n => n.KeepPitch = true, true);
-        Line("curve, keep pitch: " + Dur(s.ExportFile()) + " · " + s.Stats);
-        s.TestApply(n => { n.Curve.Clear(); n.KeepPitch = false; n.FitLen(); }, true);
-        Line($"curve removed: node {p.Nodes[0].Len:0.000} s");
+        // Speed zones: the export lasts the integral of 1 / speed, the pitch is kept, the tracks do not stretch.
+        {
+            double z0 = p.Nodes[0].Pos;
+            var half = new SpeedZone { T0 = z0 + 5, T1 = z0 + 15, Y = 300 };
+            half.Pts.Add(new ZPt(0, -1)); half.Pts.Add(new ZPt(1, -1)); half.Smooth();
+            p.Zones.Add(half); p.Touch(); s.Player.Reload(p);
+            Line($"zone 0.5x over 10 s: expect {full + 10:0.000} s; " + Dur(s.ExportFile()) + " · " + s.Stats + $" · node still {p.Nodes[0].Len:0.000} s");
+            var ramp = new SpeedZone { T0 = z0 + 20, T1 = z0 + 30, Y = 500 };
+            ramp.Pts.Add(new ZPt(0, 0)); ramp.Pts.Add(new ZPt(1, 1)); ramp.Smooth();
+            p.Zones.Add(ramp); p.Touch(); s.Player.Reload(p);
+            double want = SpeedZone.PlayTime(p.FrozenZones(), p.Start, p.End);
+            Line($"+ ramp 1x -> 2x over 10 s: expect {want:0.000} s; " + Dur(s.ExportFile()) + " · " + s.Stats);
+            p.Zones.Clear(); p.Touch(); s.Player.Reload(p);
+            Line($"zones removed: " + Dur(s.ExportFile()));
+        }
 
         double t0 = p.Nodes[0].Pos;
-        s.Press(Key.Escape); p.Cursor = t0 + 10; s.Press(Key.S); s.Frame(surf.Canvas, W, H);
+        s.Press(Key.Escape); p.Cursor = t0 + 10; s.Press(Key.S); s.Frame(surf.Canvas, W, H, null, surf);
         Line($"split at +10 s: nodes {p.Nodes.Count}");
         foreach (var n in p.Nodes) n.Selected = n.Pos > t0 + 1;
-        s.Press(Key.Delete); s.Frame(surf.Canvas, W, H);
+        s.Press(Key.Delete); s.Frame(surf.Canvas, W, H, null, surf);
         Line($"deleted tail: length {p.End - t0:0.000} (expect 10)");
-        s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H);
+        s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H, null, surf);
         Line($"undo: nodes {p.Nodes.Count}, length {p.End - t0:0.000}");
-        s.Press(Key.Y, true); s.Frame(surf.Canvas, W, H);
+        s.Press(Key.Y, true); s.Frame(surf.Canvas, W, H, null, surf);
         Line($"redo: nodes {p.Nodes.Count}, length {p.End - t0:0.000}");
 
         // Mouse edits: an edge must land exactly under the pointer, and the card must not scale while it is held.
@@ -494,10 +501,65 @@ static class Tests
             float xc = s.ScreenX(n0.Pos + n0.Len * 0.37);
             double tc = n0.Pos + n0.Len * 0.37;
             s.Mouse(surf.Canvas, W, H, InKind.Move, xc, ym);
-            s.Press(Key.S); s.Frame(surf.Canvas, W, H);
+            s.Press(Key.S); s.Frame(surf.Canvas, W, H, null, surf);
             Line($"S under the mouse: nodes {before} -> {p.Nodes.Count}, cut {(n0.End - tc) * pps:0.00} px from the pointer");
-            s.Press(Key.Z, true); s.Press(Key.Z, true); s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H);
+            s.Press(Key.Z, true); s.Press(Key.Z, true); s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H, null, surf);
             Line($"3 x undo: nodes {p.Nodes.Count}, first node {p.Nodes[0].Len:0.000} s");
+            n0 = p.Nodes[0]; pos0 = n0.Pos; // undo swaps in copies
+
+            // Taller node: pull the bottom edge.
+            float h0 = n0.Hgt, y00 = n0.Y, yb = s.ScreenY(n0.Bottom) - 2, xm = s.ScreenX(n0.Pos + n0.Len * 0.5);
+            s.Mouse(surf.Canvas, W, H, InKind.Move, xm, yb);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, xm, yb);
+            for (int i = 1; i <= 8; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, xm, yb + i * 10);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, xm, yb + 80);
+            Line($"bottom edge down 80 px: height {h0:0} -> {n0.Hgt:0} world units ({(n0.Hgt - h0) * s.ZoomLevel:0} px), moved {n0.Pos - pos0:0.000} s / {n0.Y - y00:0} up-down");
+
+            // One zoom for both axes, anchored at the cursor.
+            double wt = n0.Pos + n0.Len * 0.3; float wy = n0.Y + 20;
+            float sx0 = s.ScreenX(wt), sy0 = s.ScreenY(wy);
+            double zz0 = s.ZoomLevel;
+            for (int i = 0; i < 3; i++) s.Wheel(surf.Canvas, W, H, sx0, sy0, 1);
+            Run(s, surf, 0.6);
+            Line($"wheel x3 at a point: zoom {zz0:0.###} -> {s.ZoomLevel:0.###} (x{s.ZoomLevel / zz0:0.000}, both axes), point moved {s.ScreenX(wt) - sx0:0.00}, {s.ScreenY(wy) - sy0:0.00} px");
+            for (int i = 0; i < 3; i++) s.Wheel(surf.Canvas, W, H, sx0, sy0, -1);
+            Run(s, surf, 0.6);
+
+            // Right click without a drag opens the node's controls; a right drag pans and opens nothing.
+            float rx = s.ScreenX(n0.Pos + n0.Len * 0.5), ry = s.ScreenY(n0.Y + n0.Hgt * 0.6);
+            s.Mouse(surf.Canvas, W, H, InKind.Move, rx, ry);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, rx, ry, 1);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, rx, ry, 1);
+            bool opened = s.Ctx == n0;
+            s.Press(Key.Escape);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, rx, ry, 1);
+            for (int i = 1; i <= 5; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, rx + i * 20, ry);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, rx + 100, ry, 1);
+            Line($"right click: controls open {opened}; right drag: controls open {s.Ctx != null}");
+            Run(s, surf, 1.0);
+
+            // Speed zone: Z adds one under the node; a click in its body adds a curve point, dragging bends it,
+            // and neither the zone nor the node moves.
+            s.Press(Key.Escape); foreach (var n in p.Nodes) n.Selected = n == n0;
+            s.Press(Key.Z);
+            var zn = p.Zones[^1];
+            s.Press(Key.F); Run(s, surf, 1.2);
+            double zt0 = zn.T0, np0 = n0.Pos; int pts0 = zn.Pts.Count;
+            float zx = s.ScreenX(zn.T0 + zn.Len * 0.5), zy = s.ScreenY(zn.Y + zn.Hgt * 0.5);
+            s.Mouse(surf.Canvas, W, H, InKind.Move, zx, zy);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, zx, zy);
+            for (int i = 1; i <= 6; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, zx, zy - i * 6);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, zx, zy - 36);
+            var (lo2, hi2) = zn.Range();
+            Line($"zone: {zn.Len:0.000} s under the node; click+drag up inside: points {pts0} -> {zn.Pts.Count}, speed {lo2:0.00}..{hi2:0.00}x, zone moved {zn.T0 - zt0:0.000} s, node moved {n0.Pos - np0:0.000} s, plays {SpeedZone.PlayTime(new[] { zn }, zn.T0, zn.T1):0.000} s");
+            float hx = s.ScreenX(zn.T0 + zn.Len * 0.2), hy = s.ScreenY(zn.Y) + 6;
+            s.Mouse(surf.Canvas, W, H, InKind.Move, hx, hy);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, hx, hy);
+            for (int i = 1; i <= 5; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, hx + i * 20, hy);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, hx + 100, hy);
+            Line($"zone header dragged 100 px: moved {(zn.T0 - zt0) * s.Pps:0.0} px, points still {zn.Pts.Count}");
+            s.Press(Key.Z, true); s.Press(Key.Z, true); s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H, null, surf);
+            Line($"3 x undo: zones {p.Zones.Count}");
             s.Mouse(surf.Canvas, W, H, InKind.Move, 900, 880);
         }
 
@@ -510,9 +572,10 @@ static class Tests
         foreach (var n in p.Nodes) n.Selected = n == p.Nodes[0];
         s.Press(Key.C); s.Type("verse"); s.Press(Key.Enter);
         Line($"comment: {p.Comments.Count} '{p.Comments[0].Text}' spans {p.Comments[0].T1 - p.Comments[0].T0:0.00} s around a {p.Nodes[0].Len:0.00} s node");
-        s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H);
+        s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H, null, surf);
         Line($"undo of the rename: comment '{p.Comments[0].Text}'");
         Line(Clicks(outDir));
+        Line(ZoneClicks(outDir));
 
         // A column: a second file under the first one, both play together.
         s.DropFiles(new[] { files[^1] }, 300, 460, false);
@@ -541,7 +604,7 @@ static class Tests
         s.Press(Key.L); p.Cursor = p.Start;
         s.TogglePlay();
         double lo = 1e9, hi = -1e9; var lw = Stopwatch.StartNew();
-        while (lw.Elapsed.TotalSeconds < 2.6) { s.Frame(surf.Canvas, W, H); lo = Math.Min(lo, p.Cursor - p.Start); hi = Math.Max(hi, p.Cursor - p.Start); Thread.Sleep(3); }
+        while (lw.Elapsed.TotalSeconds < 2.6) { s.Frame(surf.Canvas, W, H, null, surf); lo = Math.Min(lo, p.Cursor - p.Start); hi = Math.Max(hi, p.Cursor - p.Start); Thread.Sleep(3); }
         Line($"loop of 1 s for 2.6 s: playhead stayed in [{lo:0.00}, {hi:0.00}], still playing {s.Player.Playing}");
         s.TogglePlay();
         Line($"version {Updater.Current}");
@@ -593,6 +656,29 @@ static class Tests
         return $"live edits on a 440 Hz sine (biggest step between samples; the sine itself has {natural:0.0000}): gain/trim right/fade {s1:0.0000}, trim left {s2:0.0000}, voices rebuilt {b1 - b0}; move {s3:0.0000}, voices rebuilt {b2 - b1}; mute {s4:0.0000}";
     }
 
+    /// <summary>A sine through a speed ramp: SoundTouch must not click and the length must follow the zone.</summary>
+    static string ZoneClicks(string outDir)
+    {
+        string path = Path.Combine(outDir, "sine.wav");
+        var c = Clip.Create(path); c.LoadTask.Wait();
+        var pr = new Project { Rate = 48000 };
+        pr.Nodes.Add(new Node { Clip = c, Pos = 0, Len = c.Seconds, Whole = true });
+        var z = new SpeedZone { T0 = 0.5, T1 = 2.5 };
+        z.Pts.Add(new ZPt(0, 0)); z.Pts.Add(new ZPt(0.5, 1)); z.Pts.Add(new ZPt(1, -1)); z.Smooth();
+        pr.Zones.Add(z);
+        var mix = new Mixer(48000) { Offline = true };
+        mix.Load(pr); mix.SetRange(c.Seconds, -1, -1); mix.Seek(0);
+        var zs = new ZoneStretch(mix, pr.FrozenZones());
+        var buf = new float[4096]; long frames = 0; float worst = 0, prev = 0; bool have = false; int n;
+        while ((n = zs.Read(buf, 0, buf.Length)) > 0)
+        {
+            for (int i = 0; i < n; i += 2) { if (have) worst = Math.Max(worst, Math.Abs(buf[i] - prev)); prev = buf[i]; have = true; }
+            frames += n / 2;
+        }
+        double want = SpeedZone.PlayTime(pr.FrozenZones(), 0, c.Seconds);
+        return $"sine through a zone 1x -> 2x -> 0.5x: {frames / 48000.0:0.000} s out (expect {want:0.000}), biggest step {worst:0.0000} (clean sine: 0.0288)";
+    }
+
     /// <summary>Background visualiser cost on its own (CPU raster, 1920x1080), plus one frame of it as an image.</summary>
     public static int FftBench(string png, string[] files)
     {
@@ -600,7 +686,7 @@ static class Tests
         using var surf = SKSurface.Create(new SKImageInfo(W, H));
         var s = new Stage { Host = new NoHost(), TestMode = true };
         s.Player.Prefer = "none";
-        s.Frame(surf.Canvas, W, H);
+        s.Frame(surf.Canvas, W, H, null, surf);
         s.DropFiles(new[] { files[0] }, 260, 200, false);
         WaitLoaded(s, surf);
         s.P.Cursor = s.P.Nodes[0].Pos + 20;
@@ -620,27 +706,42 @@ static class Tests
         using var surf = SKSurface.Create(new SKImageInfo(W, H));
         var s = new Stage { Host = new NoHost(), TestMode = true };
         s.Player.Prefer = "none";
-        s.Frame(surf.Canvas, W, H);
+        s.Frame(surf.Canvas, W, H, null, surf);
         var p = s.P;
         // A row of two cuts, a column under the first one, a faster copy further right.
         s.DropFiles(new[] { files[0] }, 260, 200, false);
         WaitLoaded(s, surf);
         double t0 = p.Nodes[0].Pos;
-        s.Press(Key.Escape); p.Cursor = t0 + 22; s.Press(Key.S); s.Frame(surf.Canvas, W, H);
+        s.Press(Key.Escape); p.Cursor = t0 + 22; s.Press(Key.S); s.Frame(surf.Canvas, W, H, null, surf);
         p.Nodes[1].Pos += 3; p.Nodes[1].FadeIn = 2.5; p.Nodes[0].FadeOut = 1.5;
         s.DropFiles(new[] { files[^1] }, 260, 360, false);
         WaitLoaded(s, surf);
         var c = p.Nodes[^1];
         c.Pos = t0 + 8; c.Y = p.Nodes[0].Y + 144; c.GainDb = -6;
-        // A tempo ramp: flat for the first half, then up to 1.2x.
-        c.Curve.Add(new CurvePt(0, 1)); c.Curve.Add(new CurvePt(c.Len * 0.45, 1)); c.Curve.Add(new CurvePt(c.Len, 1.2)); c.FitLen();
-        c.Curve[^1] = new CurvePt(c.Len, 1.2); c.FitLen();
         if (files.Length > 2) { s.DropFiles(new[] { files[1] }, 260, 500, false); WaitLoaded(s, surf); p.Nodes[^1].Pos = t0 + 30; p.Nodes[^1].Y = p.Nodes[0].Y + 288; p.Nodes[^1].Mute = true; }
         p.Nodes[0].Label = "intro";
         p.Marks.Add(new Mark { T = t0 + 12, Text = "drop", Hue = 0 });
         p.Marks.Add(new Mark { T = t0 + 34, Text = "bridge", Hue = 1 });
         p.Marks.Add(new Mark { T = t0 + 44, Hue = 4 });
-        p.Comments.Add(new Comment { T0 = t0 - 1, T1 = t0 + 27, Y0 = p.Nodes[0].Y - 40, Y1 = p.Nodes[0].Y + Node.H + 14, Text = "verse A", Hue = 2 });
+        p.Nodes[0].Hgt = 150;
+        p.Comments.Add(new Comment { T0 = t0 - 1, T1 = t0 + 27, Y0 = p.Nodes[0].Y - 40, Y1 = p.Nodes[0].Bottom + 14, Text = "verse A", Hue = 2 });
+        // A speed zone under everything: slows down, then rushes.
+        var zn = new SpeedZone { T0 = t0 + 14, T1 = t0 + 40, Y = p.Nodes.Max(n => n.Bottom) + 36 };
+        zn.Pts.Add(new ZPt(0, 0)); zn.Pts.Add(new ZPt(0.3, -0.7)); zn.Pts.Add(new ZPt(0.75, 0.9)); zn.Pts.Add(new ZPt(1, 0)); zn.Smooth();
+        p.Zones.Add(zn);
+        // A picture on the canvas, drawn with Skia so the test needs no asset.
+        string pic = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(png)), "shot_media.png");
+        using (var ps = SKSurface.Create(new SKImageInfo(640, 400)))
+        {
+            using var g = SKShader.CreateLinearGradient(new SKPoint(0, 0), new SKPoint(640, 400), new[] { new SKColor(255, 92, 147), new SKColor(92, 120, 255), new SKColor(40, 220, 180) }, SKShaderTileMode.Clamp);
+            using var pp = new SKPaint { Shader = g };
+            ps.Canvas.DrawRect(0, 0, 640, 400, pp);
+            using var tp = new SKPaint { Color = SKColors.White, TextSize = 64, IsAntialias = true };
+            ps.Canvas.DrawText("reference", 150, 220, tp);
+            using var im = ps.Snapshot(); using var d = im.Encode(SKEncodedImageFormat.Png, 100); File.WriteAllBytes(pic, d.ToArray());
+        }
+        s.AddMediaAt(pic, t0 + 44, p.Nodes[0].Y);
+        for (int i = 0; i < 400 && !s.Idle; i++) { s.Frame(surf.Canvas, W, H, null, surf); Thread.Sleep(5); }
         s.Press(Key.Escape);
         p.Start = t0 + 4; p.EndMark = t0 + 52; p.Cursor = t0 + 17; p.Touch();
         s.Press(Key.F);
@@ -649,9 +750,13 @@ static class Tests
         s.TogglePlay(); Run(s, surf, 0.5);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png, data.ToArray());
         s.TogglePlay();
-        s.SetCurveMode(true); Run(s, surf, 0.6);
-        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".curve.png", data.ToArray());
-        s.SetCurveMode(false);
+        s.OpenControls(c); Run(s, surf, 0.8);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".controls.png", data.ToArray());
+        s.OpenControls(zn); Run(s, surf, 0.8);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".zone.png", data.ToArray());
+        s.OpenControls(null); s.OpenVolume(true); Run(s, surf, 0.8);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".volume.png", data.ToArray());
+        s.OpenVolume(false); Run(s, surf, 0.4);
         foreach (var n in p.Nodes) n.Selected = n == p.Nodes[0];
         s.Press(Key.F2); s.Type("intro (renamed)"); Run(s, surf, 0.5);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".rename.png", data.ToArray());

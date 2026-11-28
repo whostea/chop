@@ -83,10 +83,7 @@ sealed class Mixer : ISampleProvider
 
     static bool SameSound(Node a, Node b)
     {
-        if (a.Clip != b.Clip || a.Rate != b.Rate || a.KeepPitch != b.KeepPitch || a.Semis != b.Semis || a.Curve.Count != b.Curve.Count) return false;
-        for (int i = 0; i < a.Curve.Count; i++)
-            if (a.Curve[i].U != b.Curve[i].U || a.Curve[i].F != b.Curve[i].F) return false;
-        return true;
+        return a.Clip == b.Clip && a.Rate == b.Rate && a.KeepPitch == b.KeepPitch && a.Semis == b.Semis;
     }
 
     bool Reusable(Voice v, Node f, long itemStart)
@@ -96,7 +93,7 @@ sealed class Mixer : ISampleProvider
         // The right edge and the fades are applied by the mixer, not baked into the chain.
         if (o.Pos == f.Pos && o.SrcStart == f.SrcStart) return true;
         // A trimmed left edge keeps the audio where it was, so a chain that is already running is still right.
-        return v.Started && !f.HasCurve && itemStart <= cur && Math.Abs((o.Pos - o.SrcStart / o.Rate) - (f.Pos - f.SrcStart / f.Rate)) < 1e-7;
+        return v.Started && itemStart <= cur && Math.Abs((o.Pos - o.SrcStart / o.Rate) - (f.Pos - f.SrcStart / f.Rate)) < 1e-7;
     }
 
     void Rebuild(long frame, bool reuse)
@@ -133,29 +130,19 @@ sealed class Mixer : ISampleProvider
     ISampleProvider MakeChain(Node s, double offSec)
     {
         int cr = s.Clip.Rate;
-        bool stretch = s.Semis != 0 || (s.KeepPitch && (s.HasCurve || Math.Abs(s.Rate - 1) >= 1e-4));
-        if (s.HasCurve && !stretch) return new Varispeed(s, offSec, rate);
-        ISampleProvider c;
-        if (s.HasCurve)
+        bool stretch = s.Semis != 0 || (s.KeepPitch && Math.Abs(s.Rate - 1) >= 1e-4);
+        long from = (long)((s.SrcStart + offSec * s.Rate) * cr);
+        ISampleProvider c = new ArraySource(s.Clip, from, long.MaxValue / 4);
+        if (stretch)
         {
-            c = new VarStretch(s, offSec);
+            c = new StretchProvider(c, s.Rate, s.KeepPitch, s.Semis);
             if (cr != rate) c = new WdlResamplingSampleProvider(c, rate);
         }
         else
         {
-            long from = (long)((s.SrcStart + offSec * s.Rate) * cr);
-            c = new ArraySource(s.Clip, from, long.MaxValue / 4);
-            if (stretch)
-            {
-                c = new StretchProvider(c, s.Rate, s.KeepPitch, s.Semis);
-                if (cr != rate) c = new WdlResamplingSampleProvider(c, rate);
-            }
-            else
-            {
-                // Plain speed change (nightcore): play the same samples faster by resampling once.
-                int eff = (int)Math.Round(cr * s.Rate);
-                if (eff != rate) c = new WdlResamplingSampleProvider(new RateOverride(c, eff), rate);
-            }
+            // Plain speed change (nightcore): play the same samples faster by resampling once.
+            int eff = (int)Math.Round(cr * s.Rate);
+            if (eff != rate) c = new WdlResamplingSampleProvider(new RateOverride(c, eff), rate);
         }
         if (s.Clip.Channels == 1) c = new Stereo(c);
         return c;
@@ -285,107 +272,75 @@ sealed class Mixer : ISampleProvider
 }
 
 /// <summary>
-/// A node with a speed curve, pitch following the speed (a turntable changing tempo). Reads the clip
-/// directly with cubic interpolation at a position that follows the curve exactly, and outputs stereo
-/// at the project rate. Never ends on its own: the mixer cuts it at the node's end.
+/// Speed zones: the finished mix runs through SoundTouch, whose tempo follows the zones at the timeline
+/// position being fed in, so the playhead moves faster or slower through a zone while the pitch stays.
+/// With no zones it passes the mix straight through (no latency, bit-exact).
 /// </summary>
-sealed class Varispeed : ISampleProvider
-{
-    const int Chunk = 64;
-    readonly Node n; readonly Clip c; readonly int rate; long outPos;
-    public WaveFormat WaveFormat { get; }
-
-    public Varispeed(Node node, double offSec, int rate)
-    {
-        n = node; c = node.Clip; this.rate = rate; outPos = (long)Math.Round(offSec * rate);
-        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(rate, 2);
-    }
-
-    static float Tap(float[] d, int ch, int k, long lim, double p)
-    {
-        long i = (long)Math.Floor(p);
-        if (i < -1 || i >= lim) return 0;
-        float t = (float)(p - i);
-        float At(long j) => j < 0 || j >= lim ? 0 : d[j * ch + k];
-        float a = At(i - 1), b = At(i), cc = At(i + 1), e = At(i + 2);
-        // Catmull-Rom
-        return b + 0.5f * t * (cc - a + t * (2 * a - 5 * b + 4 * cc - e + t * (3 * (b - cc) + e - a)));
-    }
-
-    public int Read(float[] buffer, int offset, int count)
-    {
-        int frames = count / 2, done = 0, ch = c.Channels, cr = c.Rate;
-        var d = c.Data;
-        if (d == null) { Array.Clear(buffer, offset, count); return count; }
-        long lim = d.Length / ch;
-        while (done < frames)
-        {
-            int m = Math.Min(Chunk, frames - done);
-            double p0 = n.SrcAt(outPos / (double)rate) * cr, p1 = n.SrcAt((outPos + m) / (double)rate) * cr, step = (p1 - p0) / m;
-            // Faster than the source: average two taps so the top octave folds back less.
-            double spread = step > 1.15 ? step / 4 : 0;
-            for (int i = 0; i < m; i++)
-            {
-                double p = p0 + step * i;
-                int bi = offset + (done + i) * 2;
-                if (spread > 0)
-                {
-                    float l = 0.5f * (Tap(d, ch, 0, lim, p - spread) + Tap(d, ch, 0, lim, p + spread));
-                    buffer[bi] = l;
-                    buffer[bi + 1] = ch == 1 ? l : 0.5f * (Tap(d, ch, 1, lim, p - spread) + Tap(d, ch, 1, lim, p + spread));
-                }
-                else
-                {
-                    float l = Tap(d, ch, 0, lim, p);
-                    buffer[bi] = l;
-                    buffer[bi + 1] = ch == 1 ? l : Tap(d, ch, 1, lim, p);
-                }
-            }
-            outPos += m; done += m;
-        }
-        return frames * 2;
-    }
-}
-
-/// <summary>
-/// A node with a speed curve and "keep pitch" (or a semitone shift): SoundTouch is fed small pieces
-/// of the source and its tempo follows the curve as the pieces go in. Output is at the clip's rate.
-/// </summary>
-sealed class VarStretch : ISampleProvider
+sealed class ZoneStretch : ISampleProvider
 {
     const int Piece = 256;
-    readonly Node n; readonly Clip c; readonly SoundTouchProcessor st; readonly int ch;
-    readonly float[] tmp; long pos; double u;
-    public WaveFormat WaveFormat { get; }
+    readonly Mixer mix; readonly int rate; readonly object sync = new();
+    readonly SoundTouchProcessor st;
+    readonly float[] tmp = new float[Piece * 2];
+    volatile SpeedZone[] zones;
+    bool ended, active; double tempo = 1;
+    public WaveFormat WaveFormat => mix.WaveFormat;
 
-    public VarStretch(Node node, double offSec)
+    public ZoneStretch(Mixer m, SpeedZone[] z)
     {
-        n = node; c = node.Clip; ch = c.Channels; u = offSec;
-        pos = (long)(node.SrcAt(offSec) * c.Rate);
-        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(c.Rate, ch);
-        st = new SoundTouchProcessor { SampleRate = c.Rate, Channels = ch };
-        if (node.Semis != 0) st.PitchSemiTones = node.Semis;
-        tmp = new float[Piece * ch];
+        mix = m; rate = m.Rate; zones = z ?? Array.Empty<SpeedZone>();
+        st = new SoundTouchProcessor { SampleRate = rate, Channels = 2 };
+        active = zones.Length > 0;
+    }
+
+    /// <summary>New zone layout (edits while playing). Switching stretching on or off restarts the stretcher.</summary>
+    public void SetZones(SpeedZone[] z)
+    {
+        lock (sync)
+        {
+            zones = z ?? Array.Empty<SpeedZone>();
+            bool on = zones.Length > 0;
+            if (on != active) { st.Clear(); active = on; }
+        }
+    }
+
+    /// <summary>After a seek: drop what is buffered.</summary>
+    public void Reset() { lock (sync) { st.Clear(); ended = false; } }
+
+    public double Tempo => tempo;
+
+    /// <summary>Timeline frame of the sample that will be heard next (mixer position minus what SoundTouch holds).</summary>
+    public double TimelineFrame
+    {
+        get
+        {
+            lock (sync)
+            {
+                if (!active) return mix.Position;
+                return mix.Position - st.UnprocessedSampleCount - st.AvailableSamples * tempo;
+            }
+        }
     }
 
     public int Read(float[] buffer, int offset, int count)
     {
-        int frames = count / ch, done = 0;
-        while (done < frames)
+        lock (sync)
         {
-            int got = st.ReceiveSamples(buffer.AsSpan(offset + done * ch), frames - done);
-            if (got > 0) { done += got; continue; }
-            double r = Math.Clamp(n.RateAt(u), 0.1, 8);
-            if (n.KeepPitch) st.Tempo = r; else st.Rate = r;
-            var d = c.Data;
-            long lim = d == null ? 0 : d.Length / ch;
-            long a = Math.Clamp(pos, 0, lim), b = Math.Clamp(pos + Piece, 0, lim);
-            Array.Clear(tmp);
-            if (b > a) d.AsSpan((int)(a * ch), (int)(b - a) * ch).CopyTo(tmp.AsSpan((int)(a - pos) * ch));
-            st.PutSamples(tmp.AsSpan(), Piece);
-            pos += Piece;
-            u += Piece / (double)c.Rate / r;
+            if (!active) return mix.Read(buffer, offset, count);
+            int frames = count / 2, done = 0;
+            var o = MemoryMarshal.CreateSpan(ref buffer[offset], count);
+            while (done < frames)
+            {
+                int got = st.ReceiveSamples(o.Slice(done * 2), frames - done);
+                if (got > 0) { done += got; continue; }
+                if (ended) break;
+                tempo = Math.Clamp(SpeedZone.Rate(zones, mix.Position / (double)rate), 0.25, 4);
+                st.Tempo = tempo;
+                int n = mix.Read(tmp, 0, tmp.Length);
+                if (n <= 0) { st.Flush(); ended = true; }
+                else st.PutSamples(tmp.AsSpan(0, n), n / 2);
+            }
+            return done * 2;
         }
-        return frames * ch;
     }
 }

@@ -4,19 +4,38 @@ namespace Chop;
 
 sealed partial class Stage
 {
-    SKRect updRect;
     readonly SKPaint paint = new() { IsAntialias = true };
     float[] wTop = new float[4096], wBot = new float[4096];
     bool dragStarted; float dragPressX, dragPressY;
 
     static readonly double[] Steps = { 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600 };
-    static readonly SKColor Ink = new(12, 14, 18), MuteCol = new(255, 176, 84);
+    static readonly SKColor Ink = new(12, 14, 18), MuteCol = new(255, 176, 84), ZoneCol = new(150, 128, 255), FastCol = new(94, 230, 160), SlowCol = new(255, 150, 90);
+
+    // Panel layout, computed once per frame before input so hit tests and drawing agree.
+    const float DockH = 64, DockSpace = DockH + 28;
+    SKRect dockRect, ctxRect, volRect, updRect, ctxNameRect, volBtnRect;
+    readonly Spring ctxA = new(0, 520, 0.8f), volA = new(0, 520, 0.85f);
+    object ctxShown;   // what the panel shows while it slides away
 
     void LayoutPanels()
     {
-        inspA.To(P.Nodes.Any(n => n.Selected) || selMark != null || selComment != null ? 1 : 0, dt);
-        updRect = new SKRect(W - 206, RulerH + 12, W - 16, RulerH + 46);
-        overUi = mx < SB || (update != null && updRect.Contains(mx, my));
+        float dw = Math.Min(W - 24, 720);
+        dockRect = new SKRect((W - dw) / 2, H - DockH - 16, (W + dw) / 2, H - 16);
+        if (ctx is Node cn && !P.Nodes.Contains(cn) || ctx is SpeedZone cz && !P.Zones.Contains(cz)) ctx = null;
+        if (ctx != null) ctxShown = ctx;
+        float ca = ctxA.To(ctx != null ? 1 : 0, dt);
+        float cw = Math.Min(W - 24, 760), ch = ctxShown is SpeedZone ? 112 : 112;
+        float lift = 16 * (1 - ca);
+        ctxRect = new SKRect((W - cw) / 2, dockRect.Top - 10 - ch + lift, (W + cw) / 2, dockRect.Top - 10 + lift);
+        float va = volA.To(volOpen ? 1 : 0, dt);
+        volRect = new SKRect(volBtnRect.MidX - 150, dockRect.Top - 10 - 132 + 12 * (1 - va), volBtnRect.MidX + 150, dockRect.Top - 10 + 12 * (1 - va));
+        if (volRect.Right > W - 12) volRect.Offset(W - 12 - volRect.Right, 0);
+        updRect = new SKRect(W - 236, RulerH + 12, W - 16, RulerH + 46);
+        overUi = dockRect.Contains(mx, my) || (ca > 0.5f && ctxRect.Contains(mx, my)) || (va > 0.5f && volRect.Contains(mx, my))
+                 || ((update != null || downloading) && updRect.Contains(mx, my));
+        if (ca < 0.01f && ctx == null) ctxShown = null;
+        // A press outside the open pop-ups closes them (the press still does its normal job).
+        if ((ui.Pressed || rPressed) && volOpen && !volRect.Contains(mx, my) && !volBtnRect.Contains(mx, my)) volOpen = false;
     }
 
     // ---------- background ----------
@@ -28,10 +47,10 @@ sealed partial class Stage
         foreach (double s in Steps) if (s * pps >= 110) { major = s; break; }
         double minor = major / 5 * pps >= 14 ? major / 5 : major / 2 * pps >= 14 ? major / 2 : major;
         float x0 = T2X(0);
-        if (x0 > SB) { paint.Style = SKPaintStyle.Fill; paint.Color = new SKColor(0, 0, 0, 70); c.DrawRect(SB, RulerH, x0 - SB, H - RulerH, paint); }
+        if (x0 > 0) { paint.Style = SKPaintStyle.Fill; paint.Color = new SKColor(0, 0, 0, 70); c.DrawRect(0, RulerH, x0, H - RulerH, paint); }
 
         paint.Style = SKPaintStyle.Stroke; paint.StrokeWidth = 1; paint.IsAntialias = false;
-        double tFirst = Math.Floor(X2T(SB) / minor) * minor;
+        double tFirst = Math.Floor(X2T(0) / minor) * minor;
         for (double t = tFirst; ; t += minor)
         {
             float x = MathF.Round(T2X(t)) + 0.5f;
@@ -40,23 +59,34 @@ sealed partial class Stage
             paint.Color = Math.Abs(t) < minor / 2 ? Th.Axis : maj ? Th.GridMajor : Th.Grid;
             c.DrawLine(x, RulerH, x, H, paint);
         }
-        double row = RowSnap * zy >= 12 ? RowSnap : RowSnap * 5;
+        // Rows share the zoom with time: the grid stays square-ish at any zoom.
+        double row = RowSnap;
+        while (row * z < 12) row *= 5;
         double yFirst = Math.Floor(Y2W(RulerH) / row) * row;
         for (double wy = yFirst; ; wy += row)
         {
             float y = MathF.Round(W2Y(wy)) + 0.5f;
             if (y > H) break;
-            bool maj = Math.Abs(wy / (RowSnap * 5) - Math.Round(wy / (RowSnap * 5))) < 1e-6;
+            bool maj = Math.Abs(wy / (row * 5) - Math.Round(wy / (row * 5))) < 1e-6;
             paint.Color = maj ? Th.GridMajor : Th.Grid;
-            c.DrawLine(SB, y, W, y, paint);
+            c.DrawLine(0, y, W, y, paint);
         }
         paint.IsAntialias = true; paint.Style = SKPaintStyle.Fill;
+
+        // Speed zones tint their stretch of time across the whole canvas.
+        foreach (var q in P.Zones)
+        {
+            float a = T2X(q.T0), b = T2X(q.T1);
+            if (b < 0 || a > W) continue;
+            paint.Color = ZoneCol.A(q.Selected ? 0.06f : 0.035f);
+            c.DrawRect(a, RulerH, b - a, H - RulerH, paint);
+        }
 
         // Everything outside start..end is not part of the result.
         float xa = T2X(P.Start), xb = T2X(P.End);
         paint.Color = new SKColor(0, 0, 0, 80);
-        if (xa > SB) c.DrawRect(SB, RulerH, Math.Min(xa, W) - SB, H - RulerH, paint);
-        if (xb < W && P.Nodes.Count > 0) c.DrawRect(Math.Max(xb, SB), RulerH, W - Math.Max(xb, SB), H - RulerH, paint);
+        if (xa > 0) c.DrawRect(0, RulerH, Math.Min(xa, W), H - RulerH, paint);
+        if (xb < W && P.Nodes.Count > 0) c.DrawRect(Math.Max(xb, 0), RulerH, W - Math.Max(xb, 0), H - RulerH, paint);
     }
 
     void DrawFft(GRContext gr)
@@ -64,8 +94,8 @@ sealed partial class Stage
         if (!fft.Active) return;
         var c = ui.C;
         c.Save();
-        c.ClipRect(new SKRect(SB, RulerH, W, H));
-        fft.Draw(c, SB, RulerH, W, H, gr);
+        c.ClipRect(new SKRect(0, RulerH, W, H));
+        fft.Draw(c, 0, RulerH, W, H, gr);
         c.Restore();
     }
 
@@ -89,34 +119,235 @@ sealed partial class Stage
     {
         var c = ui.C;
         c.Save();
-        c.ClipRect(new SKRect(SB, RulerH, W, H));
+        c.ClipRect(new SKRect(0, RulerH, W, H));
         foreach (var cm in P.Comments)
         {
             var r = CommentRect(cm);
             float pop = cm.Pop.To(1, dt);
-            if (r.Right < SB - 20 || r.Left > W + 20 || r.Bottom < RulerH - 20 || r.Top > H + 20) continue;
+            if (r.Right < -20 || r.Left > W + 20 || r.Bottom < RulerH - 20 || r.Top > H + 20) continue;
             var col = Th.Hues[cm.Hue % Th.Hues.Length];
             bool sel = selComment == cm, hot = hoverC == cm || grabC == cm;
             float sa = ui.Sp("cs" + cm.GetHashCode(), 0, 500, 1).To(sel ? 1 : hot ? 0.5f : 0, dt);
             float th = CommentTitleH, rad = 9;
             c.Save();
-            c.Scale(pop, pop, Math.Clamp(r.MidX, SB, W), r.Top);
+            c.Scale(pop, pop, Math.Clamp(r.MidX, 0, W), r.Top);
             ui.Fill(r, rad, col.A(0.07f + 0.03f * sa));
             c.Save();
             using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
             ui.Fill(new SKRect(r.Left, r.Top, r.Right, r.Top + th), 0, col.A(0.26f + 0.14f * sa));
-            float ts = Math.Min(12.5f, th * 0.56f), tx = Math.Max(r.Left, SB) + 10;
+            float ts = Math.Min(12.5f, th * 0.56f), tx = Math.Max(r.Left, 0) + 10;
             if (edit == cm) DrawEdit(tx, r.Top + th / 2, ts, true, Th.Text);
             else ui.Text(ui.Fit(cm.Text, Math.Max(20, r.Right - tx - 10), ts, true), tx, r.Top + th / 2, ts, Th.Text.A(0.92f), true);
             c.Restore();
             ui.Stroke(r, rad, col.A(0.45f + 0.5f * sa), 1 + 0.6f * sa);
-            // Resize grip in the bottom-right corner.
             float ga = 0.35f + 0.6f * sa;
             ui.Line(r.Right - 12, r.Bottom - 4, r.Right - 4, r.Bottom - 12, col.A(ga), 1.4f);
             ui.Line(r.Right - 8, r.Bottom - 4, r.Right - 4, r.Bottom - 8, col.A(ga), 1.4f);
             c.Restore();
         }
         c.Restore();
+    }
+
+    // ---------- media ----------
+
+    void DrawMedia()
+    {
+        var c = ui.C;
+        c.Save();
+        c.ClipRect(new SKRect(0, RulerH, W, H));
+        foreach (var m in P.Media)
+        {
+            var r = MediaRect(m);
+            float pop = m.Pop.To(1, dt), sel = m.Sel.To(m.Selected ? 1 : 0, dt), hot = m.Hot.To(hoverM == m || grabM == m ? 1 : 0, dt);
+            if (r.Right < -40 || r.Left > W + 40 || r.Bottom < RulerH - 40 || r.Top > H + 40) continue;
+            float rad = Math.Min(10, Math.Min(r.Width, r.Height) / 6);
+            c.Save();
+            if (pop != 1) c.Scale(pop, pop, Math.Clamp(r.MidX, 0, W), r.MidY);
+            ui.Glow(r, rad, 22, 6, new SKColor(0, 0, 0, 130));
+            ui.Fill(r, rad, Th.NodeBg);
+            c.Save();
+            using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+            paint.Color = SKColors.White; paint.Style = SKPaintStyle.Fill; paint.FilterQuality = SKFilterQuality.Medium;
+            bool drawn = m.Asset.Ready && m.Asset.DrawFrame(c, r, paint, time);
+            paint.FilterQuality = SKFilterQuality.None;
+            if (!drawn)
+            {
+                ui.Text(ui.Fit(m.Asset.Name, Math.Max(20, r.Width - 20), 11.5f, true), r.MidX, r.MidY - 8, 11.5f, Th.Text.A(0.8f), true, 0);
+                ui.Text(m.Asset.Error != null ? "can't open" : "loading…", r.MidX, r.MidY + 10, 10.5f, Th.Dim, false, 0);
+                if (m.Asset.Loading) Anim.Busy = true;
+            }
+            if (m.Asset.Animated) Anim.Busy = true;
+            c.Restore();
+            ui.Stroke(r, rad, Th.Mix(new SKColor(255, 255, 255, (byte)(20 + 40 * hot)), Th.Accent, sel), 1 + 0.6f * sel);
+            if (Math.Max(hot, sel) > 0.02f && r.Width > 30)
+            {
+                float ga = Math.Max(hot, sel);
+                ui.Line(r.Right - 12, r.Bottom - 4, r.Right - 4, r.Bottom - 12, Th.Text.A(0.8f * ga), 1.4f);
+                ui.Line(r.Right - 8, r.Bottom - 4, r.Right - 4, r.Bottom - 8, Th.Text.A(0.8f * ga), 1.4f);
+                if (r.Width > 120 && r.Height > 40)
+                {
+                    string nm = ui.Fit(m.Asset.Name, r.Width - 24, 10.5f, true);
+                    float tw = ui.Measure(nm, 10.5f, true);
+                    var lr = new SKRect(r.Left + 6, r.Top + 6, r.Left + 18 + tw, r.Top + 24);
+                    ui.Fill(lr, 6, new SKColor(0, 0, 0, (byte)(150 * ga)));
+                    ui.Text(nm, lr.Left + 6, lr.MidY, 10.5f, Th.Text.A(ga), true);
+                }
+            }
+            c.Restore();
+        }
+        c.Restore();
+    }
+
+    // ---------- speed zones ----------
+
+    void DrawZones()
+    {
+        var c = ui.C;
+        c.Save();
+        c.ClipRect(new SKRect(0, RulerH, W, H));
+        foreach (var q in P.Zones)
+        {
+            var r = ZoneRect(q);
+            float pop = q.Pop.To(1, dt), sel = q.Sel.To(q.Selected ? 1 : 0, dt), hot = q.Hot.To(hoverZ == q || grabZ == q ? 1 : 0, dt);
+            if (r.Right < -40 || r.Left > W + 40 || r.Bottom < RulerH - 40 || r.Top > H + 40) continue;
+            float rad = Math.Min(11, Math.Min(r.Height / 5, r.Width / 2));
+            c.Save();
+            if (pop != 1) c.Scale(pop, pop, Math.Clamp(r.MidX, 0, W), r.MidY);
+            ui.Glow(r, rad, 18, 5, new SKColor(0, 0, 0, 120));
+            if (sel > 0.01f) { var g = r; g.Inflate(2, 2); ui.Glow(g, rad, 20, 0, ZoneCol.A(0.5f * sel)); }
+            ui.Fill(r, rad, Th.Mix(new SKColor(22, 22, 34), new SKColor(30, 30, 46), hot * 0.6f + sel * 0.4f));
+            float hh = HeaderH(r);
+            c.Save();
+            using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+            ui.Fill(new SKRect(r.Left, r.Top, r.Right, r.Top + hh), 0, ZoneCol.A(0.30f + 0.12f * hot));
+            DrawZoneCurve(q, r, Math.Max(hot, sel));
+            c.Restore();
+            ui.Stroke(r, rad, Th.Mix(ZoneCol.A(0.5f + 0.3f * hot), Th.Text, sel * 0.6f), 1 + 0.6f * sel);
+            if (r.Width > 60 && hh >= 12)
+            {
+                c.Save(); c.ClipRect(r);
+                float tx = Math.Clamp(r.Left + 10, 10, Math.Max(10, r.Right - 80)), cy = r.Top + hh / 2;
+                Icon("speed", new SKRect(tx - 2, cy - 7, tx + 12, cy + 7), Th.Text.A(0.9f));
+                var (lo, hi) = q.Range();
+                string s = Math.Abs(hi - lo) < 0.005 ? $"{lo:0.00}×" : $"{lo:0.00}–{hi:0.00}×";
+                float nw = ui.Text("speed zone", tx + 18, cy, 11.5f, Th.Text.A(0.85f + 0.15f * hot), true);
+                ui.Text(s, tx + 26 + nw, cy, 10.5f, Th.Mix(ZoneCol, Th.Text, 0.4f));
+                if (r.Width > 260)
+                    ui.Text($"{Th.Time(q.Len, 1)} → plays {Th.Time(SpeedZone.PlayTime(new[] { q }, q.T0, q.T1), 1)}", Math.Min(r.Right, W) - 10, cy, 10.5f, Th.Dim, false, 1);
+                c.Restore();
+            }
+            float ha = Math.Max(hot, sel * 0.7f);
+            if (ha > 0.02f)
+            {
+                float gh = Math.Min(26, r.Height * 0.34f);
+                ui.Fill(new SKRect(r.Left + 3, r.MidY - gh / 2, r.Left + 5.5f, r.MidY + gh / 2), 1.2f, Th.Text.A(0.55f * hot));
+                ui.Fill(new SKRect(r.Right - 5.5f, r.MidY - gh / 2, r.Right - 3, r.MidY + gh / 2), 1.2f, Th.Text.A(0.55f * hot));
+                ui.Fill(new SKRect(r.MidX - 12, r.Bottom - 4, r.MidX + 12, r.Bottom - 2), 1, Th.Text.A(0.4f * hot));
+            }
+            c.Restore();
+        }
+        c.Restore();
+    }
+
+    /// <summary>The speed curve: 1x through the middle, 2x at the top, 0.5x at the bottom; faster is green, slower orange.</summary>
+    void DrawZoneCurve(SpeedZone q, SKRect r, float focus)
+    {
+        var c = ui.C;
+        var (bt, bb) = CurveBand(r);
+        if (bb - bt < 8 || r.Width < 6) return;
+        float y1 = (bt + bb) / 2;
+        using (var dash = SKPathEffect.CreateDash(new[] { 4f, 4f }, 0))
+        {
+            paint.Style = SKPaintStyle.Stroke; paint.StrokeWidth = 1; paint.Color = Th.Text.A(0.22f); paint.PathEffect = dash;
+            c.DrawLine(r.Left, y1, r.Right, y1, paint);
+            paint.Color = Th.Text.A(0.08f);
+            c.DrawLine(r.Left, bt, r.Right, bt, paint); c.DrawLine(r.Left, bb, r.Right, bb, paint);
+            paint.PathEffect = null; paint.Style = SKPaintStyle.Fill;
+        }
+        if (r.Width > 90 && bb - bt > 50)
+        {
+            float lx = Math.Min(r.Right, W) - 8;
+            ui.Text("2×", lx, bt + 6, 9, Th.Text.A(0.35f), false, 1);
+            ui.Text("1×", lx, y1 - 7, 9, Th.Text.A(0.35f), false, 1);
+            ui.Text("0.5×", lx, bb - 6, 9, Th.Text.A(0.35f), false, 1);
+        }
+        // Sample the curve once per pixel on screen.
+        float xa = Math.Max(r.Left, -2), xb = Math.Min(r.Right, W + 2);
+        if (xb - xa < 2) return;
+        using var line = new SKPath();
+        using var up = new SKPath(); using var dn = new SKPath();
+        int n = (int)(xb - xa) + 1;
+        for (int i = 0; i < n; i++)
+        {
+            float x = xa + i;
+            double u = (x - r.Left) / r.Width;
+            float y = CurvePos(r, u, q.ValueAt(u)).Y;
+            if (i == 0) line.MoveTo(x, y); else line.LineTo(x, y);
+        }
+        // Fill between the curve and the 1x line, split into the faster and the slower part.
+        using (var area = new SKPath(line))
+        {
+            area.LineTo(xb, y1); area.LineTo(xa, y1); area.Close();
+            c.Save(); c.ClipRect(new SKRect(xa, bt - 2, xb, y1));
+            paint.Color = FastCol.A(0.16f + 0.06f * focus); c.DrawPath(area, paint);
+            c.Restore();
+            c.Save(); c.ClipRect(new SKRect(xa, y1, xb, bb + 2));
+            paint.Color = SlowCol.A(0.16f + 0.06f * focus); c.DrawPath(area, paint);
+            c.Restore();
+        }
+        paint.Style = SKPaintStyle.Stroke; paint.StrokeJoin = SKStrokeJoin.Round;
+        using (var mf = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 4))
+        {
+            paint.MaskFilter = mf; paint.StrokeWidth = 4; paint.Color = ZoneCol.A(0.5f + 0.3f * focus);
+            c.DrawPath(line, paint);
+            paint.MaskFilter = null;
+        }
+        paint.StrokeWidth = 2; paint.Color = Th.Mix(ZoneCol, SKColors.White, 0.55f);
+        c.DrawPath(line, paint);
+        paint.Style = SKPaintStyle.Fill;
+
+        // The playhead's current speed inside the zone.
+        if (P.Cursor > q.T0 && P.Cursor < q.T1)
+        {
+            double u = (P.Cursor - q.T0) / q.Len;
+            var p = CurvePos(r, u, q.ValueAt(u));
+            paint.Color = SKColors.White; c.DrawCircle(p, 3.5f, paint);
+        }
+
+        if (focus < 0.05f && ptZone != q) return;
+        for (int i = 0; i < q.Pts.Count; i++)
+        {
+            var pt = q.Pts[i];
+            var pp = CurvePos(r, pt.U, pt.V);
+            bool selPt = ptZone == q && ptIdx == i;
+            bool act = selPt || (hoverZ == q && hoverPt == i);
+            if (selPt)
+            {
+                // Bezier handles of the selected point.
+                if (i > 0) Handle(pp, CurvePos(r, pt.U + pt.InU, pt.V + pt.InV));
+                if (i < q.Pts.Count - 1) Handle(pp, CurvePos(r, pt.U + pt.OutU, pt.V + pt.OutV));
+            }
+            float rd = act ? 6.5f : 4.5f;
+            paint.Color = ZoneCol.A(Math.Max(focus, selPt ? 1 : 0)); c.DrawCircle(pp, rd + 1.5f, paint);
+            paint.Color = selPt ? ZoneCol : SKColors.White.WithAlpha((byte)(255 * Math.Max(focus, 0.6f))); c.DrawCircle(pp, rd - 1, paint);
+            if (act)
+            {
+                string s = Math.Pow(2, pt.V).ToString("0.00") + "×";
+                float tw = ui.Measure(s, 10.5f, true);
+                float lx = Math.Clamp(pp.X + 9, Math.Max(r.Left, 0) + 4, Math.Max(Math.Max(r.Left, 0) + 4, Math.Min(r.Right, W) - tw - 8));
+                float ly = pp.Y < y1 ? pp.Y + 14 : pp.Y - 14;
+                ui.Fill(new SKRect(lx - 4, ly - 8, lx + tw + 4, ly + 8), 4, new SKColor(10, 11, 14, 220));
+                ui.Text(s, lx, ly, 10.5f, pt.V >= 0 ? FastCol : SlowCol, true);
+            }
+        }
+    }
+
+    void Handle(SKPoint a, SKPoint b)
+    {
+        ui.Line(a.X, a.Y, b.X, b.Y, Th.Text.A(0.6f), 1.2f);
+        var hr = new SKRect(b.X - 4, b.Y - 4, b.X + 4, b.Y + 4);
+        ui.Fill(hr, 1.5f, SKColors.White);
+        ui.Stroke(hr, 1.5f, ZoneCol, 1.4f);
     }
 
     // ---------- nodes ----------
@@ -148,7 +379,7 @@ sealed partial class Stage
     {
         var c = ui.C;
         c.Save();
-        c.ClipRect(new SKRect(SB, RulerH, W, H));
+        c.ClipRect(new SKRect(0, RulerH, W, H));
         for (int i = ghosts.Count - 1; i >= 0; i--)
         {
             var (n, age) = ghosts[i];
@@ -167,7 +398,7 @@ sealed partial class Stage
         foreach (var n in P.Nodes)
         {
             bool carried = (mode == Mode.Move && n.Selected) || (mode == Mode.CommentMove && origs.Any(o => o.n == n));
-            bool dragging = carried || ((mode is Mode.TrimL or Mode.TrimR or Mode.Curve) && n == grab);
+            bool dragging = carried || ((mode is Mode.TrimL or Mode.TrimR or Mode.NodeHeight) && n == grab);
             if (!n.Placed) { n.LastPos = n.Pos; n.LastY = n.Y; n.Placed = true; }
             if (dragging) { n.Vx.Snap(0); n.Vy.Snap(0); }
             else
@@ -179,10 +410,9 @@ sealed partial class Stage
             }
             n.LastPos = n.Pos; n.LastY = n.Y;
             n.Pop.Step(dt);
-            // Only a node that is being carried lifts; trimming must leave its edges exactly where they are.
             n.Lift.To(carried && moved ? 1 : 0, dt);
             n.Sel.To(n.Selected ? 1 : 0, dt);
-            n.Hot.To(hover == n || grab == n ? 1 : 0, dt);
+            n.Hot.To(hover == n || grab == n || ctx == n ? 1 : 0, dt);
             n.Live.To(playing && !n.Mute && P.Cursor >= n.Pos && P.Cursor < n.End ? 1 : 0, dt);
             DrawNode(n);
         }
@@ -193,14 +423,13 @@ sealed partial class Stage
     {
         var c = ui.C;
         var r = NodeRect(n);
-        if (r.Right < SB - 60 || r.Left > W + 60 || r.Bottom < RulerH - 60 || r.Top > H + 60) return;
+        if (r.Right < -60 || r.Left > W + 60 || r.Bottom < RulerH - 60 || r.Top > H + 60) return;
         float lift = n.Lift.X, sel = n.Sel.X, hot = n.Hot.X, live = n.Live.X;
         var col = NodeColor(n);
         float rad = Math.Min(11, Math.Min(r.Height / 5, r.Width / 2));
         c.Save();
-        // Appearing nodes pop in; a carried node rises by a couple of pixels. Neither moves the edges while trimming.
         float pop = n.Pop.X;
-        if (pop != 1) c.Scale(pop, pop, Math.Clamp(r.MidX, SB, W), r.MidY);
+        if (pop != 1) c.Scale(pop, pop, Math.Clamp(r.MidX, 0, W), r.MidY);
         if (lift > 0.001f) c.Translate(0, -3 * lift);
 
         ui.Glow(r, rad, 18 + 30 * lift, 5 + 14 * lift, new SKColor(0, 0, 0, (byte)(120 + 80 * lift)));
@@ -211,8 +440,7 @@ sealed partial class Stage
         float hh = HeaderH(r);
         c.Save();
         using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
-        // Header tinted with the file's own colour.
-        using (var sh = SKShader.CreateLinearGradient(new SKPoint(0, r.Top), new SKPoint(0, r.Top + hh), new[] { col.A(0.42f + 0.12f * hot), col.A(0.16f) }, SKShaderTileMode.Clamp))
+        using (var sh = SKShader.CreateLinearGradient(new SKPoint(0, r.Top), new SKPoint(0, r.Top + Math.Max(1, hh)), new[] { col.A(0.42f + 0.12f * hot), col.A(0.16f) }, SKShaderTileMode.Clamp))
         {
             paint.Shader = sh; paint.Style = SKPaintStyle.Fill;
             c.DrawRect(r.Left, r.Top, r.Width, hh, paint);
@@ -221,7 +449,7 @@ sealed partial class Stage
 
         var clip = n.Clip;
         float top = r.Top + hh + 3, bot = r.Bottom - 5;
-        if (r.Width >= 5 && bot - top > 6)
+        if (r.Width >= 5 && bot - top > 4)
         {
             if (clip.Ready)
             {
@@ -232,7 +460,6 @@ sealed partial class Stage
                     c.DrawPath(path, paint);
                     if (live > 0.01f)
                     {
-                        // The part already played lights up.
                         c.Save();
                         c.ClipRect(new SKRect(r.Left, top - 2, T2X(P.Cursor), bot + 2));
                         paint.Color = Th.Mix(col, SKColors.White, 0.65f).A(live);
@@ -243,12 +470,11 @@ sealed partial class Stage
             }
             if (clip.Loading)
             {
-                // Not decoded yet: dimmed, with a light band sweeping across.
-                float xd = clip.Ready && clip.Rate > 0 ? r.Left + (float)(n.TimeAtSrc(clip.Decoded / (double)clip.Rate) * pps) : r.Left;
+                float xd = clip.Ready && clip.Rate > 0 ? r.Left + (float)((clip.Decoded / (double)clip.Rate - n.SrcStart) / n.Rate * pps) : r.Left;
                 xd = Math.Clamp(xd, r.Left, r.Right);
                 paint.Color = new SKColor(0, 0, 0, 70);
                 c.DrawRect(xd, top - 3, r.Right - xd, bot - top + 8, paint);
-                float sw = 220, sx = Math.Max(xd, SB) + (time * 520) % (Math.Min(r.Right, W) - Math.Max(xd, SB) + sw) - sw;
+                float sw = 220, sx = Math.Max(xd, 0) + (time * 520) % (Math.Max(1, Math.Min(r.Right, W) - Math.Max(xd, 0)) + sw) - sw;
                 using var sh = SKShader.CreateLinearGradient(new SKPoint(sx, 0), new SKPoint(sx + sw, 0), new[] { SKColors.Transparent, col.A(0.22f), SKColors.Transparent }, SKShaderTileMode.Clamp);
                 paint.Shader = sh;
                 c.DrawRect(xd, r.Top, r.Right - xd, r.Height, paint);
@@ -257,13 +483,10 @@ sealed partial class Stage
             }
             else if (!clip.Ready) ui.Text("can't decode", r.MidX, (top + bot) / 2, 11, Th.Dim, false, 0);
 
-            // Fades: the attenuated corner is shaded, with the gain line on top.
             float fi = (float)(n.FadeIn * pps), fo = (float)(n.FadeOut * pps);
             paint.Color = new SKColor(0, 0, 0, 105);
             if (fi > 2) { using var p = new SKPath(); p.MoveTo(r.Left, r.Top); p.LineTo(r.Left + fi, r.Top); p.LineTo(r.Left, r.Bottom); p.Close(); c.DrawPath(p, paint); ui.Line(r.Left, r.Bottom, r.Left + fi, r.Top, Th.Text.A(0.7f)); }
             if (fo > 2) { using var p = new SKPath(); p.MoveTo(r.Right, r.Top); p.LineTo(r.Right - fo, r.Top); p.LineTo(r.Right, r.Bottom); p.Close(); c.DrawPath(p, paint); ui.Line(r.Right - fo, r.Top, r.Right, r.Bottom, Th.Text.A(0.7f)); }
-
-            if (n.HasCurve || (curveMode && (hot > 0.3f || sel > 0.3f))) DrawCurve(n, r, Math.Max(hot, sel));
         }
         c.Restore();
 
@@ -274,16 +497,15 @@ sealed partial class Stage
         {
             c.Save();
             c.ClipRect(r);
-            float tx = Math.Clamp(r.Left + 10, SB + 10, Math.Max(SB + 10, r.Right - 70));
+            float tx = Math.Clamp(r.Left + 10, 10, Math.Max(10, r.Right - 70));
             float right = mr.IsEmpty ? Math.Min(r.Right, W) - 8 : mr.Left - 7;
             string badge = "";
-            if (n.HasCurve) { var (lo, hi) = n.RateRange(); badge += $"  {lo:0.00}–{hi:0.00}×" + (n.KeepPitch ? " ♪" : ""); }
-            else if (Math.Abs(n.Rate - 1) > 1e-4) badge += $"  {n.Rate:0.00}×" + (n.KeepPitch ? " ♪" : "");
+            if (Math.Abs(n.Rate - 1) > 1e-4) badge += $"  {n.Rate:0.00}×" + (n.KeepPitch ? " ♪" : "");
             if (n.Semis != 0) badge += $"  {n.Semis:+0;-0} st";
             if (n.GainDb != 0) badge += $"  {n.GainDb:+0.0;-0.0} dB";
             string dur = Th.Time(n.Len, n.Len < 10 ? 2 : 1);
             float dw = ui.Measure(dur, 10.5f) + 12, room = right - tx - dw + 2;
-            if (edit == n)
+            if (edit == n && ctx != n)
             {
                 ui.Fill(new SKRect(tx - 5, r.Top + 2, Math.Max(tx + 60, right), r.Top + hh - 2), 4, new SKColor(10, 11, 14, 215));
                 DrawEdit(tx, r.Top + hh / 2, 11.5f, true, Th.Text);
@@ -298,19 +520,18 @@ sealed partial class Stage
             c.Restore();
         }
 
-        // Mute chip on the node itself: always lit when muted, otherwise it shows up on hover.
-        if (!mr.IsEmpty && edit != n)
+        if (!mr.IsEmpty)
         {
             float ma = Math.Max(n.Mute ? 1 : 0, Math.Max(hot, sel * 0.6f));
             if (ma > 0.02f)
             {
                 bool over = hover == n && hoverMute;
                 ui.Fill(mr, 4, n.Mute ? MuteCol.A(ma) : Th.Mix(Th.Ctl, Th.CtlHot, over ? 1 : 0).A(0.9f * ma));
-                ui.Text("M", mr.MidX, mr.MidY, 10, n.Mute ? Ink : Th.Text.A((over ? 1 : 0.7f) * ma), true, 0);
+                Icon(n.Mute ? "muted" : "volume", new SKRect(mr.MidX - 6, mr.MidY - 6, mr.MidX + 6, mr.MidY + 6), n.Mute ? Ink : Th.Text.A((over ? 1 : 0.7f) * ma));
             }
         }
 
-        // Handles appear on hover: fade knobs in the top corners, trim grips on the edges.
+        // Handles appear on hover: fade knobs in the top corners, trim grips on the edges, height grip at the bottom.
         float ha = Math.Max(hot, sel * 0.7f);
         if (ha > 0.02f && r.Width > 44)
         {
@@ -320,91 +541,31 @@ sealed partial class Stage
             float gh = Math.Min(26, r.Height * 0.34f);
             ui.Fill(new SKRect(r.Left + 3, r.MidY - gh / 2, r.Left + 5.5f, r.MidY + gh / 2), 1.2f, Th.Text.A(0.55f * hot));
             ui.Fill(new SKRect(r.Right - 5.5f, r.MidY - gh / 2, r.Right - 3, r.MidY + gh / 2), 1.2f, Th.Text.A(0.55f * hot));
+            if (r.Height > 26)
+            {
+                float gx = Math.Clamp(r.MidX, Math.Max(r.Left, 0) + 20, Math.Max(Math.Max(r.Left, 0) + 20, Math.Min(r.Right, W) - 20));
+                ui.Fill(new SKRect(gx - 12, r.Bottom - 4, gx + 12, r.Bottom - 2), 1, Th.Text.A((hover == n && hoverZone == Mode.NodeHeight || grab == n && mode == Mode.NodeHeight ? 0.9f : 0.4f) * hot));
+            }
         }
         c.Restore();
-    }
-
-    /// <summary>The speed curve over the waveform: 1x runs through the middle, up is faster.</summary>
-    void DrawCurve(Node n, SKRect r, float focus)
-    {
-        var c = ui.C;
-        float y1 = CurveY(r, 1);
-        if (curveMode)
-        {
-            using var dash = SKPathEffect.CreateDash(new[] { 4f, 4f }, 0);
-            paint.Style = SKPaintStyle.Stroke; paint.StrokeWidth = 1; paint.Color = Th.Text.A(0.28f); paint.PathEffect = dash;
-            c.DrawLine(r.Left, y1, r.Right, y1, paint);
-            paint.PathEffect = null; paint.Style = SKPaintStyle.Fill;
-            float lx = Math.Max(r.Left, SB) + 6;
-            var (bt, bb) = CurveBand(r);
-            if (r.Width > 90 && bb - bt > 40)
-            {
-                ui.Text("1.5×", Math.Min(r.Right, W) - 8, bt + 5, 9, Th.Text.A(0.4f), false, 1);
-                ui.Text("0.67×", Math.Min(r.Right, W) - 8, bb - 5, 9, Th.Text.A(0.4f), false, 1);
-            }
-        }
-        if (!n.HasCurve) return;
-        var lineCol = curveMode ? SKColors.White : Th.Text.A(0.55f);
-        using (var p = new SKPath())
-        {
-            var pts = n.Curve;
-            p.MoveTo(r.Left, CurveY(r, pts[0].F));
-            foreach (var pt in pts) p.LineTo(r.Left + (float)(pt.U * pps), CurveY(r, pt.F));
-            p.LineTo(Math.Max(r.Right, r.Left + (float)(pts[^1].U * pps)), CurveY(r, pts[^1].F));
-            paint.Style = SKPaintStyle.Stroke; paint.StrokeWidth = curveMode ? 2 : 1.3f; paint.StrokeJoin = SKStrokeJoin.Round;
-            if (curveMode)
-            {
-                using var mf = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 4);
-                paint.MaskFilter = mf; paint.Color = Th.Accent.A(0.8f); paint.StrokeWidth = 4;
-                c.DrawPath(p, paint);
-                paint.MaskFilter = null; paint.StrokeWidth = 2;
-            }
-            paint.Color = lineCol;
-            c.DrawPath(p, paint);
-            paint.Style = SKPaintStyle.Fill;
-        }
-        if (!curveMode) return;
-        for (int i = 0; i < n.Curve.Count; i++)
-        {
-            var pt = n.Curve[i];
-            float px = r.Left + (float)(pt.U * pps), py = CurveY(r, pt.F);
-            bool act = (grab == n && mode == Mode.Curve && curveIdx == i) || (hover == n && hoverPt == i);
-            float rd = act ? 6.5f : 4.5f;
-            paint.Color = Th.Accent; c.DrawCircle(px, py, rd + 1.5f, paint);
-            paint.Color = SKColors.White; c.DrawCircle(px, py, rd - 1, paint);
-            if (act || focus > 0.6f)
-            {
-                string s = (n.Rate * pt.F).ToString("0.00") + "×";
-                float tw = ui.Measure(s, 10.5f, true);
-                float lx = Math.Clamp(px + 9, Math.Max(r.Left, SB) + 4, Math.Max(Math.Max(r.Left, SB) + 4, Math.Min(r.Right, W) - tw - 8));
-                float ly = py < y1 ? py + 13 : py - 13;
-                ui.Fill(new SKRect(lx - 4, ly - 8, lx + tw + 4, ly + 8), 4, new SKColor(10, 11, 14, (byte)(act ? 230 : 170)));
-                ui.Text(s, lx, ly, 10.5f, act ? Th.Accent : Th.Text, true);
-            }
-        }
     }
 
     /// <summary>Filled min/max envelope, one column per pixel, mapped back into the source through the node's speed.</summary>
     SKPath WavePath(Node n, SKRect r, float top, float bot)
     {
-        float xa = Math.Max(r.Left, SB - 4), xb = Math.Min(r.Right, W + 4);
+        float xa = Math.Max(r.Left, -4), xb = Math.Min(r.Right, W + 4);
         int count = (int)(xb - xa) + 1;
         if (count < 2) return null;
         if (wTop.Length < count) { wTop = new float[count + 512]; wBot = new float[count + 512]; }
         var clip = n.Clip;
         double k = n.Rate * clip.Rate, span = k / pps;
-        bool curve = n.HasCurve;
         float mid = (top + bot) / 2, amp = (bot - top) / 2 * 0.97f, gain = Math.Min(4f, Db.Gain(n.GainDb));
         float pmn = 0, pmx = 0;
-        double next = curve ? n.SrcAt((xa - r.Left) / pps) * clip.Rate : 0;
         for (int i = 0; i < count; i++)
         {
-            double f0, f1;
-            if (curve) { f0 = next; f1 = next = n.SrcAt((xa + i + 1 - r.Left) / pps) * clip.Rate; }
-            else { f0 = n.SrcStart * clip.Rate + (xa + i - r.Left) / pps * k; f1 = f0 + span; }
+            double f0 = n.SrcStart * clip.Rate + (xa + i - r.Left) / pps * k, f1 = f0 + span;
             clip.MinMax(f0, f1, out float mn, out float mx);
             float lo = mn, hi = mx;
-            // Join neighbouring columns so the outline never breaks when zoomed in.
             if (i > 0) { if (lo > pmx) lo = pmx; if (hi < pmn) hi = pmn; }
             pmn = mn; pmx = mx;
             wTop[i] = mid - Math.Clamp(hi * gain, -1, 1) * amp - 0.6f;
@@ -437,12 +598,15 @@ sealed partial class Stage
         float da = dragA.To(dragFiles != null ? 1 : 0, dt);
         if (da > 0.01f && dragMeta.Count > 0)
         {
-            double t = P.Nodes.Count == 0 ? 0 : Math.Max(0, X2T(Math.Max(dragX, SB)));
-            float wy = P.Nodes.Count == 0 ? 0 : (float)(Math.Round((Y2W(Math.Max(dragY, RulerH)) - Node.H / 2) / RowSnap) * RowSnap);
+            bool first = P.Nodes.Count == 0 && P.Media.Count == 0;
+            double t = first ? 0 : Math.Max(0, X2T(dragX));
+            float wy = first ? 0 : (float)(Math.Round((Y2W(Math.Max(dragY, RulerH)) - Node.H / 2) / RowSnap) * RowSnap);
             foreach (var (name, sec) in dragMeta)
             {
-                float x = T2X(t), y = W2Y(wy), w = sec > 0 ? (float)(sec * pps) : 160;
-                var r = new SKRect(x, y, x + Math.Max(8, w), y + Node.H * (float)zy);
+                bool media = sec < 0;
+                float x = T2X(t), y = W2Y(wy), w = media ? (float)(220 * 16 / 9.0 * z) : sec > 0 ? (float)(sec * pps) : 160;
+                float hgt = (media ? 220 : Node.H) * (float)z;
+                var r = new SKRect(x, y, x + Math.Max(8, w), y + Math.Max(10, hgt));
                 ui.Fill(r, 10, Th.Accent.A(0.10f * da));
                 using (var dash = SKPathEffect.CreateDash(new[] { 7f, 5f }, time * 30))
                 {
@@ -451,31 +615,21 @@ sealed partial class Stage
                     paint.PathEffect = null; paint.Style = SKPaintStyle.Fill;
                 }
                 c.Save(); c.ClipRect(r);
-                ui.Text(ui.Fit(name, Math.Max(40, r.Width - 20), 12, true), Math.Max(r.Left, SB) + 10, r.Top + 14, 12, Th.Text.A(da), true);
-                ui.Text(sec > 0 ? Th.Time(sec, 2) : "reading…", Math.Max(r.Left, SB) + 10, r.Top + 32, 11, Th.Accent.A(da));
+                ui.Text(ui.Fit(name, Math.Max(40, r.Width - 20), 12, true), Math.Max(r.Left, 0) + 10, r.Top + 14, 12, Th.Text.A(da), true);
+                ui.Text(media ? "image / video" : sec > 0 ? Th.Time(sec, 2) : "reading…", Math.Max(r.Left, 0) + 10, r.Top + 32, 11, Th.Accent.A(da));
                 c.Restore();
-                if (shift) wy += Node.H + 12; else t += sec;
+                if (shift) wy += (media ? 220 : Node.H) + 12; else t += media ? 220 * 16 / 9.0 / TS : sec;
             }
             Anim.Busy = true;
         }
 
-        float ea = emptyA.To(P.Nodes.Count == 0 && dragFiles == null && pending.Count == 0 ? 1 : 0, dt);
+        float ea = emptyA.To(P.Nodes.Count == 0 && P.Media.Count == 0 && dragFiles == null && pending.Count == 0 ? 1 : 0, dt);
         if (ea > 0.01f)
         {
-            float cx = (SB + W) / 2, cy = (RulerH + H) / 2, breathe = 0.85f + 0.15f * MathF.Sin(time * 1.6f);
+            float cx = W / 2, cy = (RulerH + H - DockSpace) / 2, breathe = 0.85f + 0.15f * MathF.Sin(time * 1.6f);
             ui.Text("Drop audio anywhere", cx, cy - 12, 26, Th.Text.A(ea * breathe), true, 0);
-            ui.Text("X is time · stack files in a column to play them together · right-drag to pan, wheel to zoom · F1 for all shortcuts", cx, cy + 22, 12.5f, Th.Dim.A(ea), false, 0);
+            ui.Text("images and videos too · wheel zooms · right-drag pans · right-click a node for its controls · F1 for all keys", cx, cy + 22, 12.5f, Th.Dim.A(ea), false, 0);
             if (ea > 0.5f) Anim.Busy = true;
-        }
-
-        if (curveMode)
-        {
-            // A reminder that dragging inside a node now bends its speed instead of moving it.
-            string s = "SPEED CURVE  ·  drag in a node: bend · double / right click a point: remove · V: done";
-            float w = ui.Measure(s, 11, true) + 24, cx = (SB + W) / 2;
-            var r = new SKRect(cx - w / 2, H - 40, cx + w / 2, H - 14);
-            ui.Fill(r, 13, Th.Accent.A(0.92f));
-            ui.Text(s, cx, r.MidY, 11, Ink, true, 0);
         }
     }
     double snapShown;
@@ -488,7 +642,6 @@ sealed partial class Stage
         float xa = T2X(P.Start), xb = T2X(P.End), xc = T2X(P.Cursor);
         bool has = P.Nodes.Count > 0;
 
-        // Marker and note lines run through the whole canvas.
         if (has)
         {
             ui.Line(xa, RulerH, xa, H, Th.StartCol.A(0.55f), 1);
@@ -497,7 +650,7 @@ sealed partial class Stage
         foreach (var m in P.Marks)
         {
             float x = T2X(m.T);
-            if (x < SB - 2 || x > W + 2) continue;
+            if (x < -2 || x > W + 2) continue;
             ui.Line(x, RulerH, x, H, Th.Hues[m.Hue % Th.Hues.Length].A(selMark == m ? 0.85f : 0.4f), selMark == m ? 1.4f : 1);
         }
         using (var mf = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 5))
@@ -509,15 +662,15 @@ sealed partial class Stage
         ui.Line(xc, RulerH, xc, H, SKColors.White.WithAlpha(235), 1.2f);
 
         paint.Style = SKPaintStyle.Fill; paint.Color = Th.Panel.A(0.94f);
-        c.DrawRect(SB, 0, W - SB, RulerH, paint);
-        ui.Line(SB, RulerH - 0.5f, W, RulerH - 0.5f, new SKColor(255, 255, 255, 18));
-        ui.Line(SB, FlagH + 0.5f, W, FlagH + 0.5f, new SKColor(255, 255, 255, 9));
+        c.DrawRect(0, 0, W, RulerH, paint);
+        ui.Line(0, RulerH - 0.5f, W, RulerH - 0.5f, new SKColor(255, 255, 255, 18));
+        ui.Line(0, FlagH + 0.5f, W, FlagH + 0.5f, new SKColor(255, 255, 255, 9));
 
         double major = Steps[^1];
         foreach (double s in Steps) if (s * pps >= 110) { major = s; break; }
         int dec = major >= 1 ? 0 : major >= 0.1 ? 1 : major >= 0.01 ? 2 : major >= 0.001 ? 3 : 4;
         double minor = major / 5 * pps >= 14 ? major / 5 : major;
-        for (double t = Math.Floor(X2T(SB) / minor) * minor; ; t += minor)
+        for (double t = Math.Floor(X2T(0) / minor) * minor; ; t += minor)
         {
             float x = T2X(t);
             if (x > W) break;
@@ -526,9 +679,16 @@ sealed partial class Stage
             if (maj && t >= -1e-9) ui.Text(Th.Time(Math.Abs(t) < 1e-9 ? 0 : t, dec), x + 5, FlagH + 11, 10.5f, Th.Dim);
         }
 
+        // Speed zones on the ruler: where the tempo bends.
+        foreach (var q in P.Zones)
+        {
+            float a = T2X(q.T0), b = T2X(q.T1);
+            if (b < 0 || a > W) continue;
+            ui.Fill(new SKRect(a, RulerH - 8, b, RulerH - 4), 2, ZoneCol.A(q.Selected ? 0.95f : 0.6f));
+        }
+
         if (has)
         {
-            // The stretch that will play and be exported.
             using (var sh = SKShader.CreateLinearGradient(new SKPoint(xa, 0), new SKPoint(Math.Max(xa + 1, xb), 0), new[] { Th.StartCol.A(0.75f), Th.EndCol.A(0.75f) }, SKShaderTileMode.Clamp))
             {
                 paint.Shader = sh;
@@ -539,12 +699,11 @@ sealed partial class Stage
             Flag(xb, double.IsNaN(P.EndMark) ? "END · auto" : "END", Th.EndCol, true, mode == Mode.MarkB);
         }
 
-        // Notes: flags in the top band of the ruler.
         foreach (var m in P.Marks)
         {
             float pop = m.Pop.To(1, dt);
             var r = MarkRect(m);
-            if (r.Right < SB - 4 || r.Left > W + 4) continue;
+            if (r.Right < -4 || r.Left > W + 4) continue;
             var col = Th.Hues[m.Hue % Th.Hues.Length];
             bool sel = selMark == m, hot = hoverMark == m || grabMark == m;
             c.Save();
@@ -557,7 +716,6 @@ sealed partial class Stage
             c.Restore();
         }
 
-        // Playhead cap.
         using (var p = new SKPath())
         {
             p.MoveTo(xc - 7, RulerH - 16); p.LineTo(xc + 7, RulerH - 16); p.LineTo(xc + 7, RulerH - 8); p.LineTo(xc, RulerH - 1); p.LineTo(xc - 7, RulerH - 8); p.Close();
@@ -579,6 +737,205 @@ sealed partial class Stage
         ui.Line(x, y0, x, RulerH, col, 1.5f + h);
     }
 
+    // ---------- glass ----------
+
+    readonly SKPaint glassPaint = new() { IsAntialias = true, FilterQuality = SKFilterQuality.Low };
+    SKImageFilter glassBlur; float glassSigma;
+
+    /// <summary>
+    /// Frosted glass: what is already drawn under r is copied off the surface, blurred and drawn back clipped to
+    /// the rounded rect, then tinted, given a top sheen and a hairline outline. Without a surface (some test
+    /// paths) it falls back to a translucent fill.
+    /// </summary>
+    void Glass(SKRect r, float rad, float alpha = 1, SKColor? outline = null)
+    {
+        if (alpha <= 0.01f || r.Width < 2 || r.Height < 2) return;
+        var c = ui.C;
+        ui.Glow(r, rad, 36, 12, new SKColor(0, 0, 0, (byte)(150 * alpha)));
+        bool blurred = false;
+        if (frameSurf != null)
+        {
+            var m = c.TotalMatrix;
+            float scale = MathF.Sqrt(Math.Abs(m.ScaleX * m.ScaleY - m.SkewX * m.SkewY));
+            float sigma = 18 * Math.Max(0.5f, scale);
+            var dev = m.MapRect(r);
+            dev.Inflate(sigma * 2, sigma * 2);
+            var ir = SKRectI.Intersect(SKRectI.Round(dev), c.DeviceClipBounds);
+            if (ir.Width > 2 && ir.Height > 2)
+            {
+                c.Flush();
+                using var img = frameSurf.Snapshot(ir);
+                if (img != null)
+                {
+                    if (glassBlur == null || glassSigma != sigma) { glassBlur?.Dispose(); glassBlur = SKImageFilter.CreateBlur(sigma, sigma, SKShaderTileMode.Clamp); glassSigma = sigma; }
+                    c.Save();
+                    using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+                    c.ResetMatrix();
+                    glassPaint.ImageFilter = glassBlur;
+                    glassPaint.Color = SKColors.White.WithAlpha((byte)(255 * alpha));
+                    c.DrawImage(img, ir.Left, ir.Top, glassPaint);
+                    glassPaint.ImageFilter = null;
+                    c.Restore();
+                    blurred = true;
+                }
+            }
+        }
+        ui.Fill(r, rad, new SKColor(24, 26, 34, (byte)((blurred ? 120 : 235) * alpha)));
+        // Sheen: light from above, fading down the panel.
+        using (var sh = SKShader.CreateLinearGradient(new SKPoint(0, r.Top), new SKPoint(0, r.Top + Math.Min(r.Height, 60)), new[] { new SKColor(255, 255, 255, (byte)(22 * alpha)), SKColors.Transparent }, SKShaderTileMode.Clamp))
+        {
+            paint.Shader = sh; paint.Style = SKPaintStyle.Fill;
+            c.DrawRoundRect(r, rad, rad, paint);
+            paint.Shader = null;
+        }
+        var o = outline ?? new SKColor(255, 255, 255, 46);
+        ui.Stroke(r, rad, o.A(alpha), 1.2f);
+        var inner = r; inner.Inflate(-1.5f, -1.5f);
+        ui.Stroke(inner, Math.Max(0, rad - 1.5f), new SKColor(255, 255, 255, (byte)(10 * alpha)), 1);
+    }
+
+    // ---------- icons ----------
+
+    readonly SKPaint iconPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round };
+
+    /// <summary>Line icons drawn on a 24-unit grid and fitted into r.</summary>
+    void Icon(string name, SKRect r, SKColor col)
+    {
+        var c = ui.C;
+        float s = Math.Min(r.Width, r.Height) / 24f;
+        c.Save();
+        c.Translate(r.MidX - 12 * s, r.MidY - 12 * s);
+        c.Scale(s, s);
+        iconPaint.Color = col; iconPaint.StrokeWidth = Math.Max(1.7f, 1.2f / s); iconPaint.Style = SKPaintStyle.Stroke;
+        using var p = new SKPath();
+        void Fill() { iconPaint.Style = SKPaintStyle.Fill; c.DrawPath(p, iconPaint); iconPaint.Style = SKPaintStyle.Stroke; }
+        switch (name)
+        {
+            case "play": p.MoveTo(8, 5); p.LineTo(19, 12); p.LineTo(8, 19); p.Close(); Fill(); break;
+            case "stop": p.AddRoundRect(new SKRect(6.5f, 6.5f, 17.5f, 17.5f), 2, 2); Fill(); break;
+            case "loop":
+                p.AddArc(new SKRect(4, 6, 20, 18), -60, 300); c.DrawPath(p, iconPaint);
+                p.Reset(); p.MoveTo(12.6f, 5.4f); p.LineTo(16.2f, 6.8f); p.LineTo(15.2f, 10.4f); c.DrawPath(p, iconPaint);
+                break;
+            case "volume":
+                p.MoveTo(4, 9.5f); p.LineTo(8, 9.5f); p.LineTo(13, 5); p.LineTo(13, 19); p.LineTo(8, 14.5f); p.LineTo(4, 14.5f); p.Close(); c.DrawPath(p, iconPaint);
+                p.Reset(); p.AddArc(new SKRect(11, 8, 19, 16), -50, 100); c.DrawPath(p, iconPaint);
+                p.Reset(); p.AddArc(new SKRect(10, 4.5f, 22, 19.5f), -50, 100); c.DrawPath(p, iconPaint);
+                break;
+            case "muted":
+                p.MoveTo(4, 9.5f); p.LineTo(8, 9.5f); p.LineTo(13, 5); p.LineTo(13, 19); p.LineTo(8, 14.5f); p.LineTo(4, 14.5f); p.Close(); c.DrawPath(p, iconPaint);
+                c.DrawLine(16, 9.5f, 21, 14.5f, iconPaint); c.DrawLine(21, 9.5f, 16, 14.5f, iconPaint);
+                break;
+            case "gear":
+                c.DrawCircle(12, 12, 3, iconPaint);
+                for (int i = 0; i < 8; i++)
+                {
+                    float a = i * MathF.PI / 4, ca = MathF.Cos(a), sa = MathF.Sin(a);
+                    c.DrawLine(12 + ca * 6.2f, 12 + sa * 6.2f, 12 + ca * 8.8f, 12 + sa * 8.8f, iconPaint);
+                }
+                c.DrawCircle(12, 12, 6.2f, iconPaint);
+                break;
+            case "help":
+                c.DrawCircle(12, 12, 9, iconPaint);
+                p.MoveTo(9.3f, 9.5f); p.CubicTo(9.3f, 6.2f, 14.8f, 6.2f, 14.8f, 9.6f); p.CubicTo(14.8f, 11.6f, 12, 11.8f, 12, 14); c.DrawPath(p, iconPaint);
+                iconPaint.Style = SKPaintStyle.Fill; c.DrawCircle(12, 17.3f, 1.2f, iconPaint); iconPaint.Style = SKPaintStyle.Stroke;
+                break;
+            case "full":
+                p.MoveTo(4, 9); p.LineTo(4, 4); p.LineTo(9, 4); p.MoveTo(15, 4); p.LineTo(20, 4); p.LineTo(20, 9);
+                p.MoveTo(20, 15); p.LineTo(20, 20); p.LineTo(15, 20); p.MoveTo(9, 20); p.LineTo(4, 20); p.LineTo(4, 15);
+                c.DrawPath(p, iconPaint);
+                break;
+            case "open":
+                p.MoveTo(3.5f, 7); p.LineTo(3.5f, 18.5f); p.LineTo(20.5f, 18.5f); p.LineTo(20.5f, 8.5f); p.LineTo(11.5f, 8.5f); p.LineTo(9.5f, 6); p.LineTo(3.5f, 6); p.Close();
+                c.DrawPath(p, iconPaint);
+                c.DrawLine(12, 11, 12, 16, iconPaint); c.DrawLine(9.5f, 13.5f, 14.5f, 13.5f, iconPaint);
+                break;
+            case "speed":
+            case "zone":
+                p.MoveTo(3, 16); p.CubicTo(8, 16, 9, 6, 14, 7); p.CubicTo(17, 7.5f, 18, 12, 21, 12); c.DrawPath(p, iconPaint);
+                if (name == "zone") { c.DrawLine(3, 4, 3, 20, iconPaint); c.DrawLine(21, 4, 21, 20, iconPaint); }
+                break;
+            case "split":
+                c.DrawCircle(6.5f, 6.5f, 3, iconPaint); c.DrawCircle(6.5f, 17.5f, 3, iconPaint);
+                c.DrawLine(9, 8.3f, 20, 16, iconPaint); c.DrawLine(9, 15.7f, 20, 8, iconPaint);
+                break;
+            case "copy":
+                p.AddRoundRect(new SKRect(8.5f, 8.5f, 19.5f, 19.5f), 2.5f, 2.5f); c.DrawPath(p, iconPaint);
+                p.Reset(); p.MoveTo(15.5f, 6); p.LineTo(15.5f, 4.5f); p.LineTo(4.5f, 4.5f); p.LineTo(4.5f, 15.5f); p.LineTo(6, 15.5f); c.DrawPath(p, iconPaint);
+                break;
+            case "trash":
+                c.DrawLine(4, 6.5f, 20, 6.5f, iconPaint);
+                p.MoveTo(9, 6.5f); p.LineTo(9.8f, 3.8f); p.LineTo(14.2f, 3.8f); p.LineTo(15, 6.5f); c.DrawPath(p, iconPaint);
+                p.Reset(); p.MoveTo(6, 6.5f); p.LineTo(7, 20); p.LineTo(17, 20); p.LineTo(18, 6.5f); c.DrawPath(p, iconPaint);
+                c.DrawLine(10, 10, 10, 16.5f, iconPaint); c.DrawLine(14, 10, 14, 16.5f, iconPaint);
+                break;
+            case "close": c.DrawLine(6, 6, 18, 18, iconPaint); c.DrawLine(18, 6, 6, 18, iconPaint); break;
+            case "flat": c.DrawLine(3, 12, 21, 12, iconPaint); p.MoveTo(3, 7); p.CubicTo(9, 7, 9, 17, 15, 17); iconPaint.Color = col.A(0.4f); c.DrawPath(p, iconPaint); break;
+            case "pitch":
+                // A note that keeps its pitch: a quaver with a lock bar.
+                c.DrawCircle(8.5f, 16.5f, 3, iconPaint);
+                p.MoveTo(11.5f, 16.5f); p.LineTo(11.5f, 4.5f); p.LineTo(17.5f, 6.5f); c.DrawPath(p, iconPaint);
+                break;
+            case "rename": p.MoveTo(5, 19); p.LineTo(6, 15); p.LineTo(16, 5); p.LineTo(19, 8); p.LineTo(9, 18); p.Close(); c.DrawPath(p, iconPaint); break;
+            case "drag":
+                c.DrawLine(12, 4, 12, 15, iconPaint);
+                p.MoveTo(7.5f, 10.5f); p.LineTo(12, 15); p.LineTo(16.5f, 10.5f); c.DrawPath(p, iconPaint);
+                c.DrawLine(5, 19.5f, 19, 19.5f, iconPaint);
+                break;
+            case "save":
+                p.MoveTo(5, 4.5f); p.LineTo(16.5f, 4.5f); p.LineTo(19.5f, 7.5f); p.LineTo(19.5f, 19.5f); p.LineTo(4.5f, 19.5f); p.LineTo(4.5f, 4.5f); c.DrawPath(p, iconPaint);
+                p.Reset(); p.AddRect(new SKRect(8, 13, 16, 19.5f)); c.DrawPath(p, iconPaint);
+                break;
+        }
+        c.Restore();
+    }
+
+    /// <summary>Round icon button with a hover plate and a tooltip. Returns true on click.</summary>
+    bool IconButton(string id, SKRect r, string icon, string tip, bool on = false, bool enabled = true, SKColor? onCol = null)
+    {
+        bool hot = enabled && ui.Hot(r);
+        if (hot && ui.Pressed) ui.Active = id;
+        bool held = ui.Active == id && ui.Down;
+        bool click = ui.Active == id && ui.Released && hot;
+        float h = ui.Sp(id + "h").To(hot ? 1 : 0, dt), pr = ui.Sp(id + "p", 0, 900, 0.75f).To(held ? 1 : 0, dt), o = ui.Sp(id + "o").To(on ? 1 : 0, dt);
+        var oc = onCol ?? Th.Accent;
+        float rad = Math.Min(r.Width, r.Height) / 2;
+        var c = ui.C;
+        c.Save();
+        float sc = 1 - 0.08f * pr;
+        c.Scale(sc, sc, r.MidX, r.MidY);
+        if (o > 0.01f) { ui.Glow(r, rad, 14, 0, oc.A(0.35f * o)); ui.Fill(r, rad, oc.A(0.9f * o)); }
+        if (h > 0.01f) ui.Fill(r, rad, new SKColor(255, 255, 255, (byte)(22 * h * (1 - o * 0.5f))));
+        var ic = enabled ? Th.Mix(Th.Mix(Th.Text.A(0.78f), Th.Text, h), Ink, o) : Th.Dim.A(0.45f);
+        float isz = Math.Min(r.Width, r.Height) * 0.56f;
+        Icon(icon, new SKRect(r.MidX - isz / 2, r.MidY - isz / 2, r.MidX + isz / 2, r.MidY + isz / 2), ic);
+        c.Restore();
+        if (hot && tip != null)
+        {
+            float ta = ui.Sp(id + "t", 0, 300, 1).To(1, dt);
+            tips.Add((tip, r, ta));
+        }
+        else ui.Sp(id + "t", 0, 300, 1).Snap(0);
+        return click;
+    }
+
+    readonly List<(string text, SKRect r, float a)> tips = new();
+
+    void DrawTips()
+    {
+        foreach (var (text, r, a) in tips)
+        {
+            if (a < 0.05f) continue;
+            float w = ui.Measure(text, 11) + 16;
+            float x = Math.Clamp(r.MidX - w / 2, 6, W - w - 6), y = r.Top - 30;
+            var tr = new SKRect(x, y, x + w, y + 22);
+            ui.Fill(tr, 7, new SKColor(8, 9, 12, (byte)(230 * a)));
+            ui.Stroke(tr, 7, new SKColor(255, 255, 255, (byte)(24 * a)));
+            ui.Text(text, tr.MidX, tr.MidY, 11, Th.Text.A(a), false, 0);
+        }
+        tips.Clear();
+    }
+
     // ---------- panels ----------
 
     static string DbText(double v) => v <= -60 ? "-inf" : v.ToString("+0.0;-0.0;0.0") + " dB";
@@ -589,13 +946,15 @@ sealed partial class Stage
         bool modal = settings || help;
         ui.Enabled = !modal && mode == Mode.None;
 
-        DrawSide();
+        DrawCtx();
+        DrawVolume();
+        DrawDock();
 
         if (downloading)
         {
             Anim.Busy = true;
-            var r = new SKRect(W - 336, updRect.Top, W - 16, updRect.Bottom);
-            ui.Card(r, 17);
+            var r = new SKRect(W - 356, updRect.Top, W - 16, updRect.Bottom);
+            Glass(r, 17);
             DrawProgress("updpill", new SKRect(r.Left + 12, r.Bottom - 10, r.Right - 12, r.Bottom - 6));
             ui.Text($"Chop {update?.Version}  ·  " + DownloadText(), r.Left + 14, r.Top + 13, 11, Th.Text);
         }
@@ -606,7 +965,7 @@ sealed partial class Stage
         }
 
         // Toasts
-        float ty = RulerH + 16, tcx = (SB + W) / 2;
+        float ty = RulerH + 16, tcx = W / 2;
         for (int i = 0; i < toasts.Count; i++)
         {
             var (text, age) = toasts[i];
@@ -614,15 +973,16 @@ sealed partial class Stage
             const float life = 3.4f;
             float a = Math.Min(1, age / 0.18f) * Math.Clamp((life - age) / 0.35f, 0, 1);
             float ease = 1 - MathF.Pow(1 - Math.Min(1, age / 0.3f), 3);
-            float w = ui.Measure(text, 12.5f) + 30;
+            float w = Math.Min(W - 24, ui.Measure(text, 12.5f) + 30);
             var r = new SKRect(tcx - w / 2, ty - 14 * (1 - ease), tcx + w / 2, ty - 14 * (1 - ease) + 32);
             ui.Glow(r, 16, 24, 6, new SKColor(0, 0, 0, (byte)(120 * a)));
             ui.Fill(r, 16, new SKColor(36, 40, 50).A(a));
             ui.Stroke(r, 16, new SKColor(255, 255, 255, (byte)(26 * a)));
-            ui.Text(text, tcx, r.MidY, 12.5f, Th.Text.A(a), false, 0);
+            ui.Text(ui.Fit(text, w - 24, 12.5f), tcx, r.MidY, 12.5f, Th.Text.A(a), false, 0);
             ty += 38 * ease;
         }
         toasts.RemoveAll(t => t.age > 3.4f);
+        DrawTips();
 
         ui.Enabled = true;
         float sa = settingsA.To(settings ? 1 : 0, dt), ha = helpA.To(help ? 1 : 0, dt);
@@ -632,240 +992,223 @@ sealed partial class Stage
         if (ha > 0.01f) DrawHelp(ha);
     }
 
-    void Section(string label, float x, float y, string hint = null)
+    /// <summary>The glass dock at the bottom: open, speed zone, time, loop, play, drag out, volume, settings, help, full screen.</summary>
+    void DrawDock()
     {
-        ui.Text(label, x, y, 9.5f, Th.Dim, true);
-        if (hint != null) ui.Text(hint, x + SideW - 32, y, 9.5f, Th.Dim.A(0.7f), false, 1);
-    }
-
-    /// <summary>The side panel: transport, levels, export, whatever is selected, and the list of notes.</summary>
-    void DrawSide()
-    {
-        if (SB < 1) return;
         var c = ui.C;
-        float ox = SB - SideW, x = ox + 16, w = SideW - 32, gap = 6;
-        var panel = new SKRect(ox, 0, ox + SideW, H);
-        // Shadow falling onto the canvas, then the panel itself.
-        using (var sh = SKShader.CreateLinearGradient(new SKPoint(SB, 0), new SKPoint(SB + 22, 0), new[] { new SKColor(0, 0, 0, 110), SKColors.Transparent }, SKShaderTileMode.Clamp))
+        var d = dockRect;
+        Glass(d, d.Height / 2);
+        bool playing = Player.Playing;
+        float cy = d.MidY, bs = 38, gap = 6;
+        bool can = P.Nodes.Count > 0 && P.End - P.Start > 0.005;
+
+        // Centre: loop, play.
+        var play = new SKRect(d.MidX - 25, cy - 25, d.MidX + 25, cy + 25);
+        float pa = ui.Sp("playon", 0, 500, 0.8f).To(playing ? 1 : 0, dt);
+        bool playHot = ui.Hot(play);
+        if (playHot && ui.Pressed) ui.Active = "play";
+        float ph = ui.Sp("playh").To(playHot ? 1 : 0, dt), pp = ui.Sp("playp", 0, 900, 0.75f).To(ui.Active == "play" && ui.Down ? 1 : 0, dt);
+        if (ui.Active == "play" && ui.Released && playHot) TogglePlay();
+        c.Save();
+        float sc = (1 + 0.05f * ph) * (1 - 0.07f * pp);
+        c.Scale(sc, sc, play.MidX, play.MidY);
+        ui.Glow(play, 25, 22 + 10 * pa, 0, Th.Accent.A(0.35f + 0.3f * pa + 0.15f * ph));
+        using (var sh = SKShader.CreateLinearGradient(new SKPoint(0, play.Top), new SKPoint(0, play.Bottom), new[] { new SKColor(255, 130, 175), Th.Accent }, SKShaderTileMode.Clamp))
         {
             paint.Shader = sh; paint.Style = SKPaintStyle.Fill;
-            c.DrawRect(SB, 0, 22, H, paint);
+            c.DrawOval(play, paint);
             paint.Shader = null;
         }
-        ui.Fill(panel, 0, Th.Panel);
-        ui.Line(SB - 0.5f, 0, SB - 0.5f, H, new SKColor(255, 255, 255, 20));
-        c.Save();
-        c.ClipRect(panel);
+        ui.Stroke(play, 25, new SKColor(255, 255, 255, 70), 1.2f);
+        // Level ring around the button while playing.
+        float lvl = Math.Clamp(Math.Max(meterL.X, meterR.X), 0, 1.2f);
+        if (pa > 0.01f && lvl > 0.001f)
+        {
+            var ring = play; ring.Inflate(4, 4);
+            paint.Style = SKPaintStyle.Stroke; paint.StrokeWidth = 2.5f; paint.Color = Th.Mix(Th.Accent, SKColors.White, 0.4f).A(pa);
+            float db = Math.Clamp((20 * MathF.Log10(Math.Max(1e-5f, lvl)) + 48) / 48, 0, 1);
+            c.DrawArc(ring, -90, 360 * db, false, paint);
+            paint.Style = SKPaintStyle.Fill;
+        }
+        Icon(playing ? "stop" : "play", new SKRect(play.MidX - 13 + (playing ? 0 : 1.5f), play.MidY - 13, play.MidX + 13 + (playing ? 0 : 1.5f), play.MidY + 13), Ink);
+        c.Restore();
+        if (playHot) tips.Add((playing ? "stop  Space" : "play  Space", play, 1));
+
+        var loopR = new SKRect(play.Left - gap - bs - 4, cy - bs / 2, play.Left - gap - 4, cy + bs / 2);
+        if (IconButton("loop", loopR, "loop", "loop  L", loop)) ToggleLoop();
+
+        // Left: open files, speed zone, then the time readout up to the loop button.
+        float x = d.Left + 13;
+        if (IconButton("open", new SKRect(x, cy - bs / 2, x + bs, cy + bs / 2), "open", "open files  Ctrl+O")) OpenFiles();
+        x += bs + gap;
+        if (IconButton("zone", new SKRect(x, cy - bs / 2, x + bs, cy + bs / 2), "zone", "speed zone  Z", false, P.Nodes.Count > 0 || P.Zones.Count > 0, ZoneCol)) AddZone();
+        x += bs + 12;
+        float timeRight = loopR.Left - 12;
+        if (timeRight - x > 90)
+        {
+            ui.Text(Th.Time(P.Cursor, timeRight - x > 128 ? 3 : 1), x, cy - 6, 17, Th.Text, true);
+            double len = ResultLen;
+            string sub = P.Nodes.Count == 0 ? "no audio" : $"{Th.Time(P.End - P.Start, 1)}" + (P.FrozenZones().Length > 0 ? $" → {Th.Time(len, 1)}" : "");
+            ui.Text(ui.Fit(sub, timeRight - x, 10.5f), x, cy + 13, 10.5f, Th.Dim);
+        }
+
+        // Right: drag out, then the round buttons.
+        float rx = d.Right - 13 - bs;
+        if (IconButton("full", new SKRect(rx, cy - bs / 2, rx + bs, cy + bs / 2), "full", "full screen  F11")) Host?.ToggleFullscreen();
+        rx -= bs + gap;
+        if (IconButton("help", new SKRect(rx, cy - bs / 2, rx + bs, cy + bs / 2), "help", "keys  F1")) help = true;
+        rx -= bs + gap;
+        if (IconButton("set", new SKRect(rx, cy - bs / 2, rx + bs, cy + bs / 2), "gear", "settings")) settings = true;
+        rx -= bs + gap;
+        volBtnRect = new SKRect(rx, cy - bs / 2, rx + bs, cy + bs / 2);
+        if (IconButton("vol", volBtnRect, Db.Gain(Cfg.I.MonitorDb) <= 0 || Db.Gain(P.MasterDb) <= 0 ? "muted" : "volume", "volume", volOpen)) volOpen = !volOpen;
+        rx -= 10;
+
+        float dl = play.Right + gap + 4;
+        if (rx - dl > 70)
+        {
+            var dr = new SKRect(dl, cy - 19, rx, cy + 19);
+            if (ui.Hot(dr) && ui.Pressed) { dragPressX = mx; dragPressY = my; dragStarted = false; }
+            bool hot = can && ui.Hot(dr);
+            if (hot && ui.Pressed) ui.Active = "drag";
+            bool click = ui.Active == "drag" && ui.Released && hot;
+            float h = ui.Sp("dragh").To(hot ? 1 : 0, dt);
+            ui.Fill(dr, 19, can ? Th.Mix(new SKColor(255, 255, 255, 18), new SKColor(255, 255, 255, 34), h) : new SKColor(255, 255, 255, 8));
+            ui.Stroke(dr, 19, can ? Th.Accent.A(0.35f + 0.4f * h) : new SKColor(255, 255, 255, 20), 1.2f);
+            float iw = 16;
+            string lbl = can && dr.Width > 150 ? "DRAG OUT  " + Th.Time(ResultLen, 1) : dr.Width > 110 ? "DRAG OUT" : "";
+            float tw = lbl == "" ? 0 : ui.Measure(lbl, 11.5f, true);
+            float sx = dr.MidX - (iw + (tw > 0 ? 8 + tw : 0)) / 2;
+            Icon("drag", new SKRect(sx, cy - 8, sx + iw, cy + 8), can ? Th.Text : Th.Dim.A(0.5f));
+            if (tw > 0) ui.Text(lbl, sx + iw + 8, cy, 11.5f, can ? Th.Text : Th.Dim.A(0.5f), true);
+            if (ui.Active == "drag" && ui.Down && !dragStarted && (Math.Abs(mx - dragPressX) > 5 || Math.Abs(my - dragPressY) > 5)) { dragStarted = true; DragOut(); }
+            if (click && !dragStarted) CopyOut();
+            if (hot) tips.Add(("drag into a DAW or a folder · click: copy as a file", dr, 1));
+        }
+    }
+
+    void DrawVolume()
+    {
+        float a = volA.X;
+        if (a < 0.01f) return;
+        var c = ui.C;
+        var r = volRect;
+        using var lp = new SKPaint { Color = SKColors.White.WithAlpha((byte)(255 * Math.Clamp(a, 0, 1))) };
+        Glass(r, 18, a);
         bool was = ui.Enabled;
-        ui.Enabled = was && sideA.X > 0.9f;
-
-        // Logo
-        float y = 28;
-        for (int i = 0; i < 4; i++)
-        {
-            float bh = new[] { 8f, 16f, 11f, 6f }[i] * (1 + 0.25f * (Player.Playing ? MathF.Sin(time * 9 + i * 1.7f) : 0));
-            ui.Fill(new SKRect(x + i * 5, y - bh / 2, x + i * 5 + 3, y + bh / 2), 1.5f, Th.Accent);
-        }
-        ui.Text("Chop", x + 28, y, 18, Th.Text, true);
-        ui.Text("v" + Updater.Current, x + w, y + 1, 10.5f, Th.Dim, false, 1);
-
-        // Time
-        y = 74;
-        bool playing = Player.Playing;
-        ui.Text(Th.Time(P.Cursor), x, y, 31, Th.Text, true);
-        ui.Text($"{Th.Time(P.Start, 1)} → {Th.Time(P.End, 1)}   ·   {Th.Time(P.End - P.Start, 1)}", x + 1, y + 27, 11, Th.Dim);
-
-        // Transport
-        y = 122;
-        var pr = new SKRect(x, y, x + 168, y + 46);
-        if (ui.Button("play", pr, "", playing)) TogglePlay();
-        float pa = ui.Sp("playicon", 0, 600, 0.7f).To(playing ? 1 : 0, dt);
-        paint.Style = SKPaintStyle.Fill; paint.Color = Th.Mix(Th.Text, new SKColor(20, 10, 14), pa);
-        using (var p = new SKPath())
-        {
-            // The triangle morphs into a square.
-            float s = 7.5f, cx = pr.MidX + 1.5f * (1 - pa), cy = pr.MidY;
-            p.MoveTo(cx - s, cy - s); p.LineTo(cx + s, cy - s * pa); p.LineTo(cx + s, cy + s * pa); p.LineTo(cx - s, cy + s); p.Close();
-            c.DrawPath(p, paint);
-        }
-        if (ui.Button("loop", new SKRect(x + 174, y, x + w, y + 46), "loop", loop)) { loop = !loop; Cfg.I.Loop = loop; Cfg.I.Save(); ApplyRange(); }
-
-        // Meters
-        y = 180;
-        MeterH(new SKRect(x, y, x + w, y + 6), meterL.X, peakHoldL);
-        MeterH(new SKRect(x, y + 9, x + w, y + 15), meterR.X, peakHoldR);
-
-        y = 206;
+        ui.Enabled = was && a > 0.9f;
+        float x = r.Left + 14, w = r.Width - 28, y = r.Top + 14;
+        MeterH(new SKRect(x, y, x + w, y + 5), meterL.X, peakHoldL);
+        MeterH(new SKRect(x, y + 8, x + w, y + 13), meterR.X, peakHoldR);
+        y += 24;
         double m = P.MasterDb;
         if (ui.Slider("master", new SKRect(x, y, x + w, y + 34), "master", ref m, -60, 12, 0, 0.5, DbText, 1)) { P.Push("master"); P.MasterDb = m; Changed(false); }
         y += 40;
         double mon = Cfg.I.MonitorDb;
         if (ui.Slider("monitor", new SKRect(x, y, x + w, y + 34), "app volume", ref mon, -60, 12, 0, 0.5, DbText, 1)) { Cfg.I.MonitorDb = mon; Player.SetMonitor(Db.Gain(mon)); Cfg.I.Save(); }
-
-        // Export
-        y += 56;
-        Section("EXPORT", x, y, "start → end");
-        y += 14;
-        float bw = (w - gap * 2) / 3;
-        if (ui.Button("norm", new SKRect(x, y, x + bw, y + 32), "normalize", Cfg.I.Normalize, false, true, 11.5f)) { Cfg.I.Normalize = !Cfg.I.Normalize; Cfg.I.Save(); SchedulePre(); }
-        if (ui.Button("fmt", new SKRect(x + bw + gap, y, x + bw * 2 + gap, y + 32), Ext == ".mp3" ? "MP3" : "WAV", false, false, Writer.Mp3Available)) { Cfg.I.Format = Cfg.I.Format == "MP3" ? "WAV" : "MP3"; Cfg.I.Save(); SchedulePre(); }
-        bool can = P.Nodes.Count > 0 && P.End - P.Start > 0.005;
-        if (ui.Button("saveas", new SKRect(x + (bw + gap) * 2, y, x + w, y + 32), "save as", false, false, can)) SaveAs();
-        y += 38;
-        // Drag the rendered result out; a plain click copies it as a file.
-        var dr = new SKRect(x, y, x + w, y + 46);
-        if (ui.Hot(dr) && ui.Pressed) { dragPressX = mx; dragPressY = my; dragStarted = false; }
-        bool click = ui.Button("drag", dr, can ? $"DRAG OUT   {Th.Time(P.End - P.Start, 2)}" : "DRAG OUT", false, can, can, 12.5f);
-        if (ui.Active == "drag" && ui.Down && !dragStarted && (Math.Abs(mx - dragPressX) > 5 || Math.Abs(my - dragPressY) > 5)) { dragStarted = true; DragOut(); }
-        if (click && !dragStarted) CopyOut();
-
-        // Selection
-        y += 68;
-        Section("SELECTION", x, y, curveMode ? "speed curve on" : null);
-        y += 14;
-        y = DrawSelection(x, y, w, gap);
-
-        // Notes
-        float bottom = H - 58;
-        y += 22;
-        if (bottom - y > 40)
-        {
-            Section("NOTES", x, y, "M at the playhead");
-            y += 12;
-            if (P.Marks.Count == 0) ui.Text("no notes yet", x, y + 12, 11.5f, Th.Dim.A(0.6f));
-            Mark kill = null;
-            for (int i = 0; i < P.Marks.Count && y + 26 <= bottom; i++, y += 26)
-            {
-                var mk = P.Marks[i];
-                var row = new SKRect(x - 6, y, x + w + 6, y + 24);
-                bool hot = ui.Hot(row), sel = selMark == mk;
-                float ha = ui.Sp("mr" + i, 0, 600, 1).To(sel ? 1 : hot ? 0.6f : 0, dt);
-                if (ha > 0.01f) ui.Fill(row, 7, Th.Ctl.A(ha));
-                paint.Color = Th.Hues[mk.Hue % Th.Hues.Length]; paint.Style = SKPaintStyle.Fill;
-                c.DrawCircle(x + 5, row.MidY, 4, paint);
-                ui.Text(Th.Time(mk.T, 1), x + 18, row.MidY, 11, Th.Dim);
-                string label = edit == mk ? editText : mk.Text;
-                ui.Text(ui.Fit(label == "" ? "—" : label, w - 100, 11.5f), x + 76, row.MidY, 11.5f, Th.Text.A(label == "" ? 0.4f : 0.95f));
-                var xr = new SKRect(row.Right - 26, y + 2, row.Right - 4, y + 22);
-                if (hot && ui.Button("mx" + i, xr, "×", false, false, true, 13)) kill = mk;
-                else if (hot && ui.Pressed && !xr.Contains(mx, my))
-                {
-                    ClearSelection(); selMark = mk; Seek(mk.T);
-                    if (ui.Double) BeginEdit(mk, mk.Text);
-                    ui.Active = "mrow";
-                }
-            }
-            if (kill != null) { P.Push(); P.Marks.Remove(kill); if (selMark == kill) selMark = null; P.Touch(); }
-        }
-
-        // Bottom row
-        float by = H - 46, tw = (w - gap * 2) / 3;
-        if (ui.Button("set", new SKRect(x, by, x + tw, by + 32), "settings", false, false, true, 11.5f)) settings = true;
-        if (ui.Button("help", new SKRect(x + tw + gap, by, x + tw * 2 + gap, by + 32), "keys  F1", false, false, true, 11.5f)) help = true;
-        if (ui.Button("full", new SKRect(x + (tw + gap) * 2, by, x + w, by + 32), "full  F11", false, false, true, 11.5f)) Host?.ToggleFullscreen();
-
         ui.Enabled = was;
-        c.Restore();
     }
 
-    /// <summary>Controls for the selected nodes (or the selected note / comment). Returns the y below them.</summary>
-    float DrawSelection(float x, float y, float w, float gap)
+    /// <summary>Controls of the right-clicked node (or speed zone), on glass above the dock.</summary>
+    void DrawCtx()
     {
+        float a = ctxA.X;
+        if (a < 0.01f || ctxShown == null) { ctxNameRect = SKRect.Empty; return; }
         var c = ui.C;
-        var sel = Selected;
-        float a = inspA.X;
-        if (sel.Count == 0 && selMark == null && selComment == null)
-        {
-            ui.Text("nothing selected", x, y + 12, 12, Th.Dim.A(0.75f));
-            ui.Text("click a node · S cuts under the mouse", x, y + 32, 11, Th.Dim.A(0.5f));
-            ui.Text("M note · C comment · V speed curve", x, y + 50, 11, Th.Dim.A(0.5f));
-            return y + 62;
-        }
+        var r = ctxRect;
+        bool was = ui.Enabled;
+        ui.Enabled = was && ctx != null && a > 0.9f;
         using var lp = new SKPaint { Color = SKColors.White.WithAlpha((byte)(255 * Math.Clamp(a, 0, 1))) };
+        if (ctxShown is Node n0) Glass(r, 20, a, NodeColor(n0).A(0.55f));
+        else Glass(r, 20, a, ZoneCol.A(0.6f));
         c.SaveLayer(lp);
-        c.Translate(-10 * (1 - Math.Clamp(a, 0, 1)), 0);
-        float half = (w - gap) / 2;
+        float x = r.Left + 18, right = r.Right - 14, y1 = r.Top + 28, y2 = r.Bottom - 32, bs = 32, gap = 4;
 
-        if (sel.Count == 0)
+        // Close button and the icon row from the right.
+        float bx = right - bs;
+        if (IconButton("cx", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "close", "close  Esc")) ctx = null;
+        bx -= bs + gap + 8;
+        if (ctxShown is Node n)
         {
-            // A note or a comment frame.
-            object target = (object)selMark ?? selComment;
-            string text = selMark != null ? selMark.Text : selComment.Text;
-            var col = Th.Hues[(selMark?.Hue ?? selComment.Hue) % Th.Hues.Length];
-            paint.Color = col; paint.Style = SKPaintStyle.Fill;
-            c.DrawCircle(x + 6, y + 14, 5, paint);
-            if (edit == target) DrawEdit(x + 20, y + 14, 13, true, Th.Text);
-            else ui.Text(ui.Fit(text == "" ? (selMark != null ? "note" : "comment") : text, w - 24, 13, true), x + 20, y + 14, 13, Th.Text, true);
-            y += 34;
-            ui.Text(selMark != null ? "note at " + Th.Time(selMark.T, 2) : "comment frame · drag its title to move what is inside", x, y, 11, Th.Dim);
-            y += 18;
-            if (ui.Button("srn", new SKRect(x, y, x + half, y + 32), "rename  F2", false, false, true, 11.5f)) Rename();
-            if (ui.Button("sdel", new SKRect(x + half + gap, y, x + w, y + 32), "delete", false, false, true, 11.5f)) DeleteSelected();
-            y += 32;
-            // Colour
-            y += 10;
-            for (int i = 0; i < Th.Hues.Length; i++)
+            var sel = Selected;
+            if (!sel.Contains(n)) sel = new List<Node> { n };
+            if (IconButton("cdel", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "trash", "delete  Del")) { DeleteSelected(); ctx = null; }
+            bx -= bs + gap;
+            if (IconButton("cdup", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "copy", "duplicate  Ctrl+D")) Duplicate();
+            bx -= bs + gap;
+            bool canSplit = P.Cursor > n.Pos + 1e-4 && P.Cursor < n.End - 1e-4;
+            if (IconButton("csplit", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "split", "split at the playhead  S", false, canSplit)) Split(false, sel.Count > 1 ? null : n);
+            bx -= bs + gap;
+            if (IconButton("cmute", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), n.Mute ? "muted" : "volume", n.Mute ? "unmute  Ctrl+M" : "mute  Ctrl+M", n.Mute, true, MuteCol)) { bool mu = !n.Mute; ApplyNodes(null, s => s.Mute = mu, false); }
+            bx -= bs + gap;
+            if (IconButton("crn", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "rename", "rename  F2")) BeginEdit(n, n.Name);
+            bx -= 12;
+
+            // Colour dot, name (click to rename), length.
+            paint.Color = NodeColor(n); paint.Style = SKPaintStyle.Fill;
+            ui.C.DrawCircle(x + 5, y1, 5, paint);
+            ctxNameRect = new SKRect(x + 16, y1 - 15, bx, y1 + 15);
+            string dur = (sel.Count > 1 ? sel.Count + " nodes · " : "") + Th.Time(n.Len, 2);
+            float dw = ui.Measure(dur, 11) + 14;
+            if (edit == n)
             {
-                var hr = new SKRect(x + i * 30, y, x + i * 30 + 22, y + 22);
-                bool cur = (selMark?.Hue ?? selComment.Hue) % Th.Hues.Length == i;
-                if (cur) ui.Stroke(new SKRect(hr.Left - 3, hr.Top - 3, hr.Right + 3, hr.Bottom + 3), 8, Th.Text.A(0.8f), 1.4f);
-                ui.Fill(hr, 6, Th.Hues[i]);
-                if (ui.Hot(hr) && ui.Pressed && !cur)
-                {
-                    P.Push();
-                    if (selMark != null) selMark.Hue = i; else selComment.Hue = i;
-                    P.Touch(); ui.Active = "hue";
-                }
+                ui.Fill(ctxNameRect, 8, new SKColor(8, 9, 12, 220));
+                ui.Stroke(ctxNameRect, 8, Th.Accent.A(0.8f));
+                DrawEdit(ctxNameRect.Left + 8, y1, 13.5f, true, Th.Text);
             }
-            y += 22;
-            c.Restore();
-            return y;
-        }
+            else
+            {
+                bool nh = ui.Hot(ctxNameRect);
+                if (nh) ui.Fill(ctxNameRect, 8, new SKColor(255, 255, 255, 14));
+                ui.Text(ui.Fit(n.Name, ctxNameRect.Width - dw - 16, 13.5f, true), ctxNameRect.Left + 8, y1, 13.5f, Th.Text, true);
+                ui.Text(dur, ctxNameRect.Right - 8, y1, 11, Th.Dim, false, 1);
+                if (nh && ui.Pressed && ui.Enabled) { BeginEdit(n, n.Name); ui.Active = "cname"; }
+            }
 
-        var first = sel[0];
-        var nameR = new SKRect(x - 4, y, x + w + 4, y + 28);
-        bool nameHot = ui.Hot(nameR);
-        if (nameHot && edit != first) ui.Fill(nameR, 7, Th.Ctl.A(0.7f));
-        string dur = sel.Count > 1 ? "" : Th.Time(first.Len, 2);
-        if (edit == first)
-        {
-            ui.Fill(nameR, 7, new SKColor(10, 11, 14));
-            ui.Stroke(nameR, 7, Th.Accent.A(0.8f));
-            DrawEdit(x + 4, nameR.MidY, 13, true, Th.Text);
+            // Sliders: speed (+ keep pitch), pitch, gain.
+            float sw = (r.Width - 36 - 34 - 3 * 10) / 3, sx = x;
+            double v = n.Rate;
+            if (ui.Slider("speed", new SKRect(sx, y2 - 17, sx + sw, y2 + 17), "speed", ref v, 0.5, 2, 1, 0.01, s => s.ToString("0.00") + "×", 0.02)) ApplyNodes("rate", s => s.SetRate(v), true);
+            sx += sw + 4;
+            if (IconButton("keep", new SKRect(sx, y2 - 17, sx + 34, y2 + 17), "pitch", n.KeepPitch ? "keep pitch: on" : "keep pitch: off (nightcore)", n.KeepPitch)) { bool k = !n.KeepPitch; ApplyNodes(null, s => s.KeepPitch = k, true); }
+            sx += 34 + 10;
+            double st = n.Semis;
+            if (ui.Slider("pitch", new SKRect(sx, y2 - 17, sx + sw, y2 + 17), "pitch", ref st, -12, 12, 0, 1, s => s.ToString("+0;-0;0") + " st")) ApplyNodes("pitch", s => s.Semis = (int)st, true);
+            sx += sw + 10;
+            double g = n.GainDb;
+            if (ui.Slider("gain", new SKRect(sx, y2 - 17, r.Right - 18, y2 + 17), "gain", ref g, -60, 12, 0, 0.5, DbText, 1)) ApplyNodes("gain", s => s.GainDb = g, false);
         }
-        else
+        else if (ctxShown is SpeedZone q)
         {
-            string label = sel.Count > 1 ? sel.Count + " nodes" : first.Name;
-            ui.Text(ui.Fit(label, w - ui.Measure(dur, 11) - 16, 13, true), x + 4, nameR.MidY, 13, Th.Text, true);
-            ui.Text(dur, x + w, nameR.MidY, 11, Th.Dim, false, 1);
-            if (nameHot && ui.Pressed && sel.Count == 1) { BeginEdit(first, first.Name); ui.Active = "name"; }
-        }
-        y += 34;
+            ctxNameRect = SKRect.Empty;
+            if (IconButton("zdel", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "trash", "delete zone  Del")) { P.Push(); P.Zones.Remove(q); ctx = null; Changed(true); }
+            bx -= bs + gap;
+            if (IconButton("zflat", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "flat", "flatten to 1×")) FlattenZone(q);
+            bx -= 12;
+            Icon("zone", new SKRect(x - 2, y1 - 9, x + 16, y1 + 9), ZoneCol);
+            var (lo, hi) = q.Range();
+            float nw = ui.Text("Speed zone", x + 24, y1, 13.5f, Th.Text, true);
+            string info = $"{lo:0.00}–{hi:0.00}×  ·  {Th.Time(q.T0, 1)} – {Th.Time(q.T1, 1)}  ·  plays {Th.Time(SpeedZone.PlayTime(new[] { q }, q.T0, q.T1), 2)} instead of {Th.Time(q.Len, 2)}";
+            ui.Text(ui.Fit(info, bx - x - nw - 40, 11), x + 36 + nw, y1, 11, Th.Dim);
 
-        double v = first.Rate;
-        if (ui.Slider("speed", new SKRect(x, y, x + w, y + 34), "speed", ref v, 0.5, 2, 1, 0.01, s => s.ToString("0.00") + "×", 0.02)) ApplyNodes("rate", n => n.SetRate(v), true);
-        y += 40;
-        float third = (w - gap * 2) / 3;
-        if (ui.Button("keep", new SKRect(x, y, x + third, y + 32), "keep pitch", first.KeepPitch, false, true, 11.5f)) { bool k = !first.KeepPitch; ApplyNodes(null, n => n.KeepPitch = k, true); }
-        if (ui.Button("curve", new SKRect(x + third + gap, y, x + third * 2 + gap, y + 32), "curve  V", curveMode, false, true, 11.5f)) curveMode = !curveMode;
-        bool anyCurve = sel.Any(n => n.HasCurve);
-        if (ui.Button("flat", new SKRect(x + (third + gap) * 2, y, x + w, y + 32), "flatten", false, false, anyCurve, 11.5f))
-            ApplyNodes(null, n => { if (!n.HasCurve) return; double se = n.SrcAt(n.Len); n.Curve.Clear(); Refit(n, se, false); }, true);
-        y += 38;
-        double st = first.Semis;
-        if (ui.Slider("pitch", new SKRect(x, y, x + w, y + 34), "pitch", ref st, -12, 12, 0, 1, s => s.ToString("+0;-0;0") + " st")) ApplyNodes("pitch", n => n.Semis = (int)st, true);
-        y += 40;
-        double g = first.GainDb;
-        if (ui.Slider("gain", new SKRect(x, y, x + w, y + 34), "gain", ref g, -60, 12, 0, 0.5, DbText, 1)) ApplyNodes("gain", n => n.GainDb = g, false);
-        y += 40;
-        float q = (w - gap * 3) / 4;
-        if (ui.Button("mute", new SKRect(x, y, x + q, y + 32), "mute", first.Mute, false, true, 11.5f)) { bool mu = !first.Mute; ApplyNodes(null, n => n.Mute = mu, false); }
-        if (ui.Button("split", new SKRect(x + q + gap, y, x + q * 2 + gap, y + 32), "split", false, false, true, 11.5f)) Split(false);
-        if (ui.Button("dup", new SKRect(x + (q + gap) * 2, y, x + q * 3 + gap * 2, y + 32), "copy", false, false, true, 11.5f)) Duplicate();
-        if (ui.Button("del", new SKRect(x + (q + gap) * 3, y, x + w, y + 32), "delete", false, false, true, 11.5f)) DeleteSelected();
-        y += 32;
+            if (ptZone == q && ptIdx >= 0 && ptIdx < q.Pts.Count)
+            {
+                // The selected point's speed and place, as sliders.
+                var p = q.Pts[ptIdx];
+                float sw = (r.Width - 36 - 10) / 2;
+                double sp = Math.Pow(2, p.V);
+                if (ui.Slider("zpv", new SKRect(x, y2 - 17, x + sw, y2 + 17), "point speed", ref sp, 0.5, 2, 1, 0.01, s => s.ToString("0.00") + "×", 0.02))
+                { P.Push("zpv"); p.V = Math.Log2(sp); q.Pts[ptIdx] = p; q.Smooth(); Changed(true); }
+                double at = q.T0 + p.U * q.Len;
+                double lo2 = q.T0 + (ptIdx > 0 ? q.Pts[ptIdx - 1].U + 0.002 : 0) * q.Len, hi2 = q.T0 + (ptIdx < q.Pts.Count - 1 ? q.Pts[ptIdx + 1].U - 0.002 : 1) * q.Len;
+                if (hi2 > lo2 + 0.01 && ui.Slider("zpu", new SKRect(x + sw + 10, y2 - 17, r.Right - 18, y2 + 17), "point at", ref at, lo2, hi2, at, 0.01, s => Th.Time(s, 2)))
+                { P.Push("zpu"); p.U = (at - q.T0) / q.Len; q.Pts[ptIdx] = p; q.Smooth(); Changed(true); }
+            }
+            else
+                ui.Text(ui.Fit("click inside the zone: add a point · drag points up (faster) or down (slower) · drag a selected point's handles · Alt: break the tangent · double-click: remove", r.Width - 36, 11), x, y2, 11, Th.Dim.A(0.9f));
+        }
         c.Restore();
-        return y;
+        ui.Enabled = was;
     }
 
     void MeterH(SKRect r, float level, float hold)
@@ -887,7 +1230,8 @@ sealed partial class Stage
     void DrawSettings(float a)
     {
         var c = ui.C;
-        var card = SKRect.Create((W - 500) / 2, (H - 510) / 2, 500, 510);
+        float chh = Math.Min(H - 20, 610);
+        var card = SKRect.Create((W - 500) / 2, (H - chh) / 2, 500, chh);
         if (ui.Pressed && settings && !card.Contains(mx, my)) { settings = false; ui.Pressed = false; }
         using var lp = new SKPaint { Color = SKColors.White.WithAlpha((byte)(255 * Math.Clamp(a, 0, 1))) };
         c.SaveLayer(lp);
@@ -926,6 +1270,10 @@ sealed partial class Stage
         if (kb[ki] != cfg.Mp3Kbps) { cfg.Mp3Kbps = kb[ki]; dirty = true; }
         y += 50;
 
+        ui.Text("Normalize the export to 0 dBFS", x0, y, 12.5f, Th.Text);
+        bool nm = ui.Switch("snorm", new SKRect(right - 46, y - 13, right, y + 13), cfg.Normalize);
+        if (nm != cfg.Normalize) { cfg.Normalize = nm; dirty = true; }
+        y += 40;
         ui.Text("Background FFT", x0, y, 12.5f, Th.Text);
         bool fftOn = ui.Switch("sfft", new SKRect(right - 46, y - 13, right, y + 13), cfg.BackgroundFft);
         if (fftOn != cfg.BackgroundFft) { cfg.BackgroundFft = fftOn; dirty = true; }
@@ -950,6 +1298,7 @@ sealed partial class Stage
         else if (update != null && !updateBusy) { if (ui.Button("supd", new SKRect(right - 150, y - 15, right, y + 15), updateReady ? "restart to update" : "update now", false, true)) InstallUpdate(); }
         else if (ui.Button("schk", new SKRect(right - 110, y - 15, right, y + 15), "check now", false, false, !updateBusy)) CheckUpdate(true);
 
+        if (ui.Button("ssave", new SKRect(x0, card.Bottom - 54, x0 + 130, card.Bottom - 22), "save as…  Ctrl+S", false, false, P.Nodes.Count > 0)) { settings = false; SaveAs(); }
         if (ui.Button("sdone", new SKRect(right - 96, card.Bottom - 54, right, card.Bottom - 22), "done", false, true)) settings = false;
         c.Restore();
         if (dirty) { cfg.Save(); SchedulePre(); }
@@ -978,30 +1327,30 @@ sealed partial class Stage
 
     static readonly (string keys, string what)[] HelpRows =
     {
-        ("drop files", "add nodes (hold Shift: stack as a column)"),
-        ("right / middle drag", "pan the canvas"),
-        ("wheel", "zoom time · Ctrl: node height · Shift / Alt: scroll"),
+        ("drop files", "audio becomes nodes · images, GIFs and videos too (Shift: stack as a column)"),
+        ("wheel", "zoom, like a node editor · Shift: scroll time · Ctrl / Alt: scroll up and down"),
+        ("right / middle drag", "pan · right click a node or a zone: its controls"),
         ("F", "frame everything (or the selection)"),
         ("drag a node", "move · Alt: leave a copy · Shift: no snapping"),
-        ("drag node edges", "trim"),
+        ("drag node edges", "trim · bottom edge: taller node, bigger waveform"),
         ("drag corner dots", "fade in / out"),
+        ("Z", "speed zone: the project plays faster / slower there, pitch kept"),
+        ("inside a zone", "click: add a point · drag: bend · double-click: remove · header: move"),
         ("S", "cut the node under the mouse (or at the playhead)"),
-        ("M chip on a node,  Ctrl+M", "mute"),
+        ("speaker on a node,  Ctrl+M", "mute"),
         ("F2,  double-click a name", "rename a node, a note or a comment"),
         ("M", "note at the playhead · drag its flag · double-click: rename"),
         ("C", "comment frame around the selection · drag its title to move the group"),
-        ("V", "speed curve: drag inside a node to bend its speed over time"),
         ("drag on empty space", "box select"),
         ("click empty / ruler", "move the playhead"),
         ("drag START / END flags", "where playback and export begin and stop"),
         ("[  or  I,   ]  or  O", "set start / end at the playhead"),
-        ("double-click a flag", "reset it · double-click a node body: markers around it"),
         ("Space,  L", "play / stop,  loop"),
         ("Del,  Ctrl+D", "delete, duplicate"),
         ("Ctrl+Z,  Ctrl+Y", "undo, redo"),
         ("DRAG OUT", "drag the result out · click or Ctrl+C: copy as a file"),
         ("Ctrl+S,  Ctrl+E,  Ctrl+O", "save as, open export folder, open files"),
-        ("Tab,  F11", "hide the side panel, full screen"),
+        ("Esc,  F11", "close panels / deselect, full screen"),
     };
 
     void DrawHelp(float a)
@@ -1009,7 +1358,8 @@ sealed partial class Stage
         var c = ui.C;
         float rowH = Math.Min(24, (H - 130) / HelpRows.Length);
         float ch = 76 + HelpRows.Length * rowH + 16;
-        var card = SKRect.Create((W - 720) / 2, (H - ch) / 2, 720, ch);
+        float cw = Math.Min(W - 24, 780);
+        var card = SKRect.Create((W - cw) / 2, (H - ch) / 2, cw, ch);
         if (ui.Pressed && help) { help = false; ui.Pressed = false; }
         using var lp = new SKPaint { Color = SKColors.White.WithAlpha((byte)(255 * Math.Clamp(a, 0, 1))) };
         c.SaveLayer(lp);
@@ -1021,7 +1371,7 @@ sealed partial class Stage
         foreach (var (keys, what) in HelpRows)
         {
             ui.Text(keys, card.Left + 26, y, 12.5f, Th.Accent, true);
-            ui.Text(what, card.Left + 250, y, 12.5f, Th.Text);
+            ui.Text(ui.Fit(what, card.Width - 270, 12.5f), card.Left + 250, y, 12.5f, Th.Text);
             y += rowH;
         }
         c.Restore();
