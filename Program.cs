@@ -34,6 +34,7 @@ static class Program
             //   --updatetest report.txt     checks GitHub for a newer release and swaps this exe for it
             if (args.Length >= 3 && args[0] == "--selftest") return Tests.SelfTest(args[1], args[2..]);
             if (args.Length >= 3 && args[0] == "--shot") return Tests.Shot(args[1], args[2..]);
+            if (args.Length >= 3 && args[0] == "--wavebench") return Tests.WaveBench(args[1], args[2]);
             if (args.Length >= 3 && args[0] == "--uibench") return Tests.UiBench(args[1], args[2]);
             if (args.Length >= 3 && args[0] == "--stress") return Tests.Stress(args[1], args[2]);
             if (args.Length >= 3 && args[0] == "--fftbench") return Tests.FftBench(args[1], args[2..]);
@@ -830,6 +831,46 @@ static class Tests
             using var img = surf.Snapshot(); using var data = img.Encode(SKEncodedImageFormat.Png, 80);
             File.WriteAllBytes(report + "." + zoomSteps + ".png", data.ToArray());
         }
+        File.WriteAllText(report, sb.ToString());
+        return 0;
+    }
+
+    /// <summary>Zooming into one tall node from the whole file down to single samples: frame cost at each step.</summary>
+    public static int WaveBench(string report, string file)
+    {
+        Cfg.ReadOnly = true;
+        const int BW = 2560, BH = 1440;
+        var sb = new StringBuilder();
+        using var surf = SKSurface.Create(new SKImageInfo(BW, BH));
+        var s = new Stage { Host = new NoHost(), TestMode = true };
+        s.Player.Prefer = "none";
+        s.Frame(surf.Canvas, BW, BH, null, surf);
+        s.DropFiles(new[] { file }, 300, 300, false);
+        var n = s.P.Nodes[0];
+        n.Clip.WaitPcm();
+        n.Hgt = 160;
+        s.Press(Key.F);
+        for (int i = 0; i < 90; i++) s.Frame(surf.Canvas, BW, BH, null, surf);
+        sb.AppendLine($"{Path.GetFileName(file)}: {n.Clip.Seconds:0.0} s, {n.Clip.Rate} Hz x{n.Clip.Channels}, decoder {n.Clip.Decoder}");
+        Prof.On = true;
+        for (int step = 0; step < 30; step++)
+        {
+            Prof.Ms.Clear();
+            var times = new List<double>();
+            // Zoom in a little every frame, like a held wheel: the waveform is rebuilt each frame at a new scale.
+            for (int i = 0; i < 40; i++)
+            {
+                if (i % 4 == 0) s.Wheel(surf.Canvas, BW, BH, BW / 2f, s.ScreenY(n.Y + n.Hgt / 2), 0.2f);
+                var f = Stopwatch.StartNew();
+                s.Frame(surf.Canvas, BW, BH, null, surf);
+                surf.Canvas.Flush();
+                times.Add(f.Elapsed.TotalMilliseconds);
+            }
+            double fpp = n.Clip.Rate / (s.ZoomLevel * 10);
+            sb.AppendLine($"{fpp,9:0.0} frames/px: frame median {Pct(times, 0.5):0.00} ms p95 {Pct(times, 0.95):0.00} · " + string.Join(", ", Prof.Ms.OrderByDescending(kv => kv.Value).Take(8).Select(kv => $"{kv.Key} {kv.Value / times.Count:0.00}")));
+        }
+        Prof.On = false;
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 80)) File.WriteAllBytes(report + ".png", data.ToArray());
         File.WriteAllText(report, sb.ToString());
         return 0;
     }

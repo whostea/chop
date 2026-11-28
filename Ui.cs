@@ -68,14 +68,38 @@ sealed class Ui
 
     // ---------- drawing ----------
 
+    /// <summary>
+    /// A card zoomed far in can be millions of pixels wide; Skia still walks (and, for blurs and anti-aliased
+    /// clips, rasterizes) the whole shape. Cut it to what is visible plus a margin wide enough that its rounded
+    /// corners and shadow never show the cut.
+    /// </summary>
+    public SKRect Visible(SKRect r, float margin)
+    {
+        var b = C.LocalClipBounds;
+        if (b.IsEmpty) return r;
+        float l = b.Left - margin, t = b.Top - margin, rt = b.Right + margin, bt = b.Bottom + margin;
+        if (r.Left >= l && r.Top >= t && r.Right <= rt && r.Bottom <= bt) return r;
+        return new SKRect(Math.Max(r.Left, l), Math.Max(r.Top, t), Math.Min(r.Right, rt), Math.Min(r.Bottom, bt));
+    }
+
+    /// <summary>Clip to a rounded card (anti-aliased only when it is big enough for the corners to matter).</summary>
+    public void ClipCard(SKRect r, float rad)
+    {
+        r = Visible(r, rad + 4);
+        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); C.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
+        else C.ClipRect(r);
+    }
+
     public void Fill(SKRect r, float rad, SKColor c)
     {
+        r = Visible(r, rad + 4);
         p.Style = SKPaintStyle.Fill; p.Color = c; p.Shader = null; p.MaskFilter = null;
         C.DrawRoundRect(r, rad, rad, p);
     }
 
     public void Stroke(SKRect r, float rad, SKColor c, float w = 1)
     {
+        r = Visible(r, rad + w + 4);
         p.Style = SKPaintStyle.Stroke; p.StrokeWidth = w; p.Color = c; p.Shader = null; p.MaskFilter = null;
         C.DrawRoundRect(r, rad, rad, p);
         p.Style = SKPaintStyle.Fill;
@@ -96,6 +120,7 @@ sealed class Ui
     public void Glow(SKRect r, float rad, float blur, float dy, SKColor c)
     {
         if (c.Alpha == 0 || r.Width <= 0 || r.Height <= 0) return;
+        r = Visible(r, rad + blur * 2 + Math.Abs(dy) + 8);
         int b = Math.Max(1, (int)MathF.Round(blur));
         float rq = MathF.Round(Math.Max(0, rad) * 2) / 2;
         var (img, pad, corner) = GlowImage(b, rq);
@@ -103,8 +128,29 @@ sealed class Ui
         var dst = new SKRect(r.Left - pad, r.Top - pad, r.Right + pad, r.Bottom + pad);
         // An alpha-only image is drawn as a mask in the paint's colour: no colour filter needed.
         p.Style = SKPaintStyle.Fill; p.Color = c; p.Shader = null; p.MaskFilter = null;
-        int k = pad + corner;
-        C.DrawImageNinePatch(img, new SKRectI(k, k, k + 1, k + 1), dst, p);
+        // Only the ring: the middle of a glow sits under the card it belongs to, and on a card bigger than the screen
+        // that middle would be a full-screen blend for nothing. Corners as they are, edges stretched along their length.
+        float k = pad + corner;
+        float kx = Math.Min(k, dst.Width / 2), ky = Math.Min(k, dst.Height / 2);
+        int sz = img.Width;
+        float s0 = k, s1 = sz - k;
+        float x0 = dst.Left, x1 = dst.Left + kx, x2 = dst.Right - kx, x3 = dst.Right;
+        float y0 = dst.Top, y1 = dst.Top + ky, y2 = dst.Bottom - ky, y3 = dst.Bottom;
+        void Part(float sl, float st, float sr, float sb, float dl, float dt, float dr, float db)
+        {
+            if (dr - dl < 0.01f || db - dt < 0.01f) return;
+            C.DrawImage(img, new SKRect(sl, st, sr, sb), new SKRect(dl, dt, dr, db), p);
+        }
+        Part(0, 0, kx, ky, x0, y0, x1, y1);                       // corners
+        Part(sz - kx, 0, sz, ky, x2, y0, x3, y1);
+        Part(0, sz - ky, kx, sz, x0, y2, x1, y3);
+        Part(sz - kx, sz - ky, sz, sz, x2, y2, x3, y3);
+        Part(s0, 0, s0 + 1, ky, x1, y0, x2, y1);                  // edges
+        Part(s0, sz - ky, s0 + 1, sz, x1, y2, x2, y3);
+        Part(0, s0, kx, s0 + 1, x0, y1, x1, y2);
+        Part(sz - kx, s0, sz, s0 + 1, x2, y1, x3, y2);
+        // The middle only shows when the card is small next to its blur (it then isn't covered well by the card).
+        if (pad > Math.Min(r.Width, r.Height) / 2) Part(s0, s0, s0 + 1, s0 + 1, x1, y1, x2, y2);
     }
 
     static readonly Dictionary<(int, float), (SKImage, int, int)> glows = new();

@@ -614,6 +614,62 @@ sealed class Clip
     [ThreadStatic] static float[] scratch;
 
     /// <summary>Min/max over the frame range [f0, f1) across all channels. Parts without peaks yet read as silence.</summary>
+    // ---------- fine peaks ----------
+    // Between single samples and B0 blocks the waveform needs something in the middle, otherwise every pixel column
+    // reads up to a thousand samples from disk each frame. A clip that is zoomed into gets min/max per BF frames,
+    // as 16-bit (quiet material keeps its shape), built once from its samples off the UI thread; a few dozen
+    // clips keep theirs, the least recently zoomed ones drop it again.
+    const int BF = 64;
+    volatile short[] pkF;
+    int fineState;                            // 0 none, 1 building, 2 ready
+    static readonly LinkedList<Clip> fineLru = new();
+    LinkedListNode<Clip> fineNode;
+
+    void WantFine()
+    {
+        lock (fineLru)
+        {
+            if (fineNode != null) { fineLru.Remove(fineNode); fineLru.AddFirst(fineNode); return; }
+            if (fineState != 0 || !(pcmDone || direct) || Store == null) return;
+            fineState = 1;
+        }
+        Task.Run(() =>
+        {
+            try
+            {
+                var st = Store;
+                long total = Decoded;
+                int ch = st.Channels;
+                var a = new short[(int)((total + BF - 1) / BF) * 2];
+                var buf = new float[BF * 1024 * ch];
+                for (long f = 0; f < total; f += BF * 1024)
+                {
+                    int n = (int)Math.Min(BF * 1024, total - f);
+                    st.Read(f, n, buf.AsSpan(0, n * ch));
+                    for (int b = 0; b * BF < n; b++)
+                    {
+                        int s0 = b * BF * ch, s1 = Math.Min(n, (b + 1) * BF) * ch;
+                        float lo = float.MaxValue, hi = float.MinValue;
+                        for (int i = s0; i < s1; i++) { float v = buf[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+                        long bi = (f / BF + b) * 2;
+                        a[bi] = (short)Math.Clamp(MathF.Floor(lo * 32767), -32767, 32767);
+                        a[bi + 1] = (short)Math.Clamp(MathF.Ceiling(hi * 32767), -32767, 32767);
+                    }
+                }
+                pkF = a;
+                lock (fineLru)
+                {
+                    fineState = 2;
+                    fineNode = fineLru.AddFirst(this);
+                    while (fineLru.Count > 48) { var old = fineLru.Last.Value; fineLru.RemoveLast(); old.pkF = null; old.fineNode = null; old.fineState = 0; }
+                }
+                Changed?.Invoke();
+            }
+            catch { lock (fineLru) fineState = 0; }
+        });
+    }
+
+    /// <summary>Min/max of the frames [f0, f1), from the cheapest level that still shows them truthfully.</summary>
     public void MinMax(double f0, double f1, out float mn, out float mx)
     {
         mn = mx = 0;
@@ -622,8 +678,22 @@ sealed class Clip
         long span = i1 - i0;
         var st = Store;
         long dec = Decoded;
-        // Zoomed in to single samples: read them, when they are on disk.
-        if (span < B0 && st != null && i1 <= dec)
+        if (span < B0)
+        {
+            var fine = pkF;
+            if (fine == null) WantFine();
+            // Between the fine blocks and B0: the fine level (a handful of entries per pixel).
+            if (span >= BF && fine != null && i1 <= fine.Length / 2 * (long)BF)
+            {
+                long fb0 = i0 / BF, fb1 = Math.Max(fb0 + 1, (i1 + BF - 1) / BF);
+                int flo = short.MaxValue, fhi = short.MinValue;
+                for (long b = fb0; b < fb1; b++) { int l = fine[b * 2], h = fine[b * 2 + 1]; if (l < flo) flo = l; if (h > fhi) fhi = h; }
+                mn = flo / 32767f; mx = fhi / 32767f;
+                return;
+            }
+        }
+        // Zoomed in to single samples (or the fine level is still being built): read them, when they are on disk.
+        if (span < B0 && st != null && i1 <= dec && (span < BF || pkF == null && span < 256))
         {
             int ch = st.Channels, n = (int)span;
             var s = scratch ??= new float[B0 * 2];

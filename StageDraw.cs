@@ -161,8 +161,7 @@ sealed partial class Stage
             c.Save();
             // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
         // rect clip instead, their corners are a pixel or two.
-        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
-        else c.ClipRect(r);
+        ui.ClipCard(r, rad);
             ui.Fill(new SKRect(r.Left, r.Top, r.Right, r.Top + th), 0, col.A(0.26f + 0.14f * sa));
             float ts = Math.Min(12.5f, th * 0.56f), tx = Math.Max(r.Left, 0) + 10;
             if (edit == cm) DrawEdit(tx, r.Top + th / 2, ts, true, Th.Text);
@@ -197,8 +196,7 @@ sealed partial class Stage
             c.Save();
             // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
         // rect clip instead, their corners are a pixel or two.
-        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
-        else c.ClipRect(r);
+        ui.ClipCard(r, rad);
             paint.Color = SKColors.White; paint.Style = SKPaintStyle.Fill; paint.FilterQuality = SKFilterQuality.Medium;
             bool drawn = m.Asset.Ready && m.Asset.DrawFrame(c, r, paint, time);
             paint.FilterQuality = SKFilterQuality.None;
@@ -252,8 +250,7 @@ sealed partial class Stage
             c.Save();
             // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
         // rect clip instead, their corners are a pixel or two.
-        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
-        else c.ClipRect(r);
+        ui.ClipCard(r, rad);
             ui.Fill(new SKRect(r.Left, r.Top, r.Right, r.Top + hh), 0, ZoneCol.A(0.30f + 0.12f * hot));
             DrawZoneCurve(q, r, Math.Max(hot, sel));
             c.Restore();
@@ -464,18 +461,18 @@ sealed partial class Stage
         if (live > 0.01f) ui.Glow(r, rad, r.Height >= 24 ? 26 : 10, 0, col.A(0.45f * live));
         // Glows are fill-rate: on small cards (lots of them on screen) the accent outline says "selected" well enough.
         if (sel > 0.01f && r.Height >= 24) { var g = r; g.Inflate(2, 2); ui.Glow(g, rad, 20, 0, Th.Accent.A(0.5f * sel)); }
-        ui.Fill(r, rad, Th.Mix(Th.NodeBg, new SKColor(36, 40, 50), hot * 0.6f + sel * 0.4f));
+        var bodyCol = Th.Mix(Th.NodeBg, new SKColor(36, 40, 50), hot * 0.6f + sel * 0.4f);
+        ui.Fill(r, rad, bodyCol);
 
         float hh = HeaderH(r);
         c.Save();
         // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
         // rect clip instead, their corners are a pixel or two.
-        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
-        else c.ClipRect(r);
+        ui.ClipCard(r, rad);
         using (var sh = SKShader.CreateLinearGradient(new SKPoint(0, r.Top), new SKPoint(0, r.Top + Math.Max(1, hh)), new[] { col.A(0.42f + 0.12f * hot), col.A(0.16f) }, SKShaderTileMode.Clamp))
         {
             paint.Shader = sh; paint.Style = SKPaintStyle.Fill;
-            c.DrawRect(r.Left, r.Top, r.Width, hh, paint);
+            { var hr = ui.Visible(new SKRect(r.Left, r.Top, r.Right, r.Top + hh), 4); c.DrawRect(hr, paint); }
             paint.Shader = null;
         }
 
@@ -485,17 +482,17 @@ sealed partial class Stage
         {
             if (clip.HasPeaks || clip.Ready)
             {
-                using var path = WavePath(n, r, top, bot);
-                if (path != null)
+                int wn = BuildWave(n, r, top, bot);
+                if (wn > 0)
                 {
-                    paint.Color = col.A(n.Mute ? 0.5f : 0.92f);
-                    c.DrawPath(path, paint);
+                    // Opaque (pre-mixed with the card): a zoomed-in card can fill the screen with columns, and an opaque
+                    // fill is a plain copy where a translucent one is a blend per pixel.
+                    DrawWave(wn, Th.Mix(bodyCol, col.WithAlpha(255), (n.Mute ? 0.5f : 0.92f) * col.Alpha / 255f).WithAlpha(255));
                     if (live > 0.01f)
                     {
                         c.Save();
                         c.ClipRect(new SKRect(r.Left, top - 2, T2X(P.Cursor), bot + 2));
-                        paint.Color = Th.Mix(col, SKColors.White, 0.65f).A(live);
-                        c.DrawPath(path, paint);
+                        DrawWave(wn, Th.Mix(col, SKColors.White, 0.65f).A(live));
                         c.Restore();
                     }
                 }
@@ -602,13 +599,34 @@ sealed partial class Stage
         c.Restore();
     }
 
+    float waveX0;
+
+    /// <summary>
+    /// Draws what BuildWave left in wTop/wBot: one aliased rectangle per pixel column. The same envelope as a filled
+    /// outline, but an anti-aliased polygon (or one path of thousands of strokes) with steep edges on every column is
+    /// the slowest thing Skia can be asked to fill when zoomed in; separate rects are plain span fills (and one
+    /// batch on the GPU).
+    /// </summary>
+    void DrawWave(int count, SKColor col)
+    {
+        paint.Shader = null; paint.Color = col; paint.Style = SKPaintStyle.Fill; paint.IsAntialias = false;
+        var c = ui.C;
+        var vb = c.LocalClipBounds;
+        for (int i = 0; i < count; i++)
+        {
+            float t = Math.Max(wTop[i], vb.Top - 1), b = Math.Min(wBot[i], vb.Bottom + 1);
+            if (b > t) c.DrawRect(waveX0 + i, t, 1, b - t, paint);
+        }
+        paint.IsAntialias = true;
+    }
+
     /// <summary>Filled min/max envelope, one column per pixel, mapped back into the source through the node's speed.</summary>
-    SKPath WavePath(Node n, SKRect r, float top, float bot, double ppsHere = 0, float clipL = -4, float clipR = float.NaN)
+    int BuildWave(Node n, SKRect r, float top, float bot, double ppsHere = 0, float clipL = -4, float clipR = float.NaN)
     {
         double pps = ppsHere > 0 ? ppsHere : this.pps;
         float xa = Math.Max(r.Left, clipL), xb = Math.Min(r.Right, float.IsNaN(clipR) ? W + 4 : clipR);
         int count = (int)(xb - xa) + 1;
-        if (count < 2) return null;
+        if (count < 2) return 0;
         if (wTop.Length < count) { wTop = new float[count + 512]; wBot = new float[count + 512]; }
         var clip = n.Clip;
         double k = n.Rate * clip.Rate, span = k / pps;
@@ -624,12 +642,11 @@ sealed partial class Stage
             wTop[i] = mid - Math.Clamp(hi * gain, -1, 1) * amp - 0.6f;
             wBot[i] = mid - Math.Clamp(lo * gain, -1, 1) * amp + 0.6f;
         }
-        var path = new SKPath();
-        path.MoveTo(xa, wTop[0]);
-        for (int i = 1; i < count; i++) path.LineTo(xa + i, wTop[i]);
-        for (int i = count - 1; i >= 0; i--) path.LineTo(xa + i, wBot[i]);
-        path.Close();
-        return path;
+        // At least one pixel tall, so silence is still a line.
+        for (int i = 0; i < count; i++)
+            if (wBot[i] - wTop[i] < 1) { float m = (wTop[i] + wBot[i]) / 2; wTop[i] = m - 0.5f; wBot[i] = m + 0.5f; }
+        waveX0 = MathF.Floor(xa);
+        return count;
     }
 
     // ---------- overlays ----------
@@ -824,8 +841,7 @@ sealed partial class Stage
                     c.Save();
                     // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
         // rect clip instead, their corners are a pixel or two.
-        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
-        else c.ClipRect(r);
+        ui.ClipCard(r, rad);
                     c.ResetMatrix();
                     glassPaint.ImageFilter = glassBlur;
                     glassPaint.Color = SKColors.White.WithAlpha((byte)(255 * alpha));
@@ -1357,10 +1373,8 @@ sealed partial class Stage
     {
         if (!n.Clip.HasPeaks && !n.Clip.Ready) return;
         var fake = new SKRect(u0, area.Top, u1, area.Bottom);
-        using var path = WavePath(n, fake, area.Top + 6, area.Bottom - 6, (u1 - u0) / Math.Max(1e-6, n.Len), area.Left, area.Right);
-        if (path == null) return;
-        paint.Color = NodeColor(n).A(0.16f); paint.Style = SKPaintStyle.Fill;
-        ui.C.DrawPath(path, paint);
+        int wn = BuildWave(n, fake, area.Top + 6, area.Bottom - 6, (u1 - u0) / Math.Max(1e-6, n.Len), area.Left, area.Right);
+        if (wn > 0) DrawWave(wn, NodeColor(n).A(0.16f));
     }
 
     /// <summary>
