@@ -78,28 +78,53 @@ sealed class FftVisual : IDisposable
     readonly float[] raw = new float[WinN + Warmup];
     readonly float[] points = new float[Pts];
 
-    // Preallocated geometry & vertex arrays for the crisp 2.5 px line (zero per-frame managed allocations).
+    // Preallocated geometry for the crisp line: 4 vertices per point (outer/inner on both sides) and a
+    // static index buffer, so a frame builds 4096 positions instead of 18 vertices per segment.
     readonly float[] px = new float[Pts], py = new float[Pts];
-    readonly float[] nx = new float[Pts], ny = new float[Pts];
-    readonly SKPoint[] corePos = new SKPoint[Segs * 18];
-    readonly SKColor[] coreCol = new SKColor[Segs * 18];
+    readonly SKPoint[] corePos = new SKPoint[Pts * 4];
+    readonly SKColor[] coreCol = new SKColor[Pts * 4];
+    static readonly ushort[] CoreIdx = BuildIndices();
+    SKColor lastCore;
 
-    // Downscaled GPU surfaces (~640x360) for 4-pass wide atmospheric Gaussian bloom at locked 240 Hz.
+    // Bloom, built like Unreal Engine 4's: the line is drawn into a half-resolution buffer; every further level
+    // is that buffer shrunk by half again (down to 1/64 of the canvas) and blurred in the same draw, so each level
+    // costs one pass. The levels are weighted after UE's default Bloom1..6 Tint and summed from the smallest up
+    // (the UE "up" pass), and the result reaches the screen in one additive blit.
+    const int Levels = 6;
+    static readonly float[] BloomSize = { 0.3f, 1f, 2f, 10f, 30f, 64f };            // percent of the canvas width
+    static readonly float[] BloomTint = { 0.3465f, 0.138f, 0.1176f, 0.066f, 0.066f, 0.061f };
+    const float BloomIntensity = 3.2f;   // the source is a thin line, not HDR, so it needs more gain than UE's 0.675
     GRContext lastGr;
-    SKSurface bloomSrc, bloomOut;
+    SKSurface lineSurf;
+    readonly SKSurface[] level = new SKSurface[Levels];
+    readonly SKImageFilter[] blurs = new SKImageFilter[Levels];
+    readonly SKColorFilter[] tints = new SKColorFilter[Levels];
+    SKColorFilter tint0;
     int bloomW, bloomH;
 
     readonly SKPaint corePaint = new() { IsAntialias = true, BlendMode = SKBlendMode.SrcOver };
     readonly SKPaint bloomDrawPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2.2f, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round };
-    readonly SKPaint blurPaint = new() { IsAntialias = true, FilterQuality = SKFilterQuality.Low, BlendMode = SKBlendMode.Plus };
-    readonly SKPaint blitPaint = new() { IsAntialias = true, FilterQuality = SKFilterQuality.Low, BlendMode = SKBlendMode.Plus };
-
-    // 4 progressive blur radii: tight glow -> mid halo -> wide spread -> far atmospheric aura (never blows out).
-    readonly SKImageFilter blur1 = SKImageFilter.CreateBlur(2.0f, 2.0f);
-    readonly SKImageFilter blur2 = SKImageFilter.CreateBlur(6.5f, 6.5f);
-    readonly SKImageFilter blur3 = SKImageFilter.CreateBlur(18.0f, 18.0f);
-    readonly SKImageFilter blur4 = SKImageFilter.CreateBlur(40.0f, 40.0f);
+    readonly SKPaint blurPaint = new() { FilterQuality = SKFilterQuality.Low, BlendMode = SKBlendMode.Src };
+    readonly SKPaint addPaint = new() { FilterQuality = SKFilterQuality.Low, BlendMode = SKBlendMode.Plus };
+    readonly SKPaint blitPaint = new() { FilterQuality = SKFilterQuality.Low, BlendMode = SKBlendMode.Plus };
     readonly SKPath bloomPath = new();
+
+    static ushort[] BuildIndices()
+    {
+        var idx = new ushort[Segs * 18];
+        int k = 0;
+        for (int i = 0; i < Segs; i++)
+        {
+            int a = i * 4, b = (i + 1) * 4; // 0 outer-left, 1 inner-left, 2 inner-right, 3 outer-right
+            for (int p = 0; p < 3; p++)
+            {
+                int q = p + 1;
+                idx[k++] = (ushort)(a + p); idx[k++] = (ushort)(a + q); idx[k++] = (ushort)(b + p);
+                idx[k++] = (ushort)(a + q); idx[k++] = (ushort)(b + q); idx[k++] = (ushort)(b + p);
+            }
+        }
+        return idx;
+    }
 
     AudioTap lastTap;
     double playSample;
@@ -197,21 +222,10 @@ sealed class FftVisual : IDisposable
         float centerY = top + h * 0.5f;
         float amp = h * 0.48f; // full canvas height on loud hits
         float inv = 1f / (Pts - 1);
-
         for (int i = 0; i < Pts; i++)
         {
             px[i] = left + w * (i * inv);
             py[i] = centerY - points[i] * amp;
-        }
-
-        for (int i = 0; i < Pts; i++)
-        {
-            int i0 = i > 0 ? i - 1 : 0;
-            int i1 = i < Pts - 1 ? i + 1 : Pts - 1;
-            float tx = px[i1] - px[i0], ty = py[i1] - py[i0];
-            float invL = 1f / MathF.Max(1e-5f, MathF.Sqrt(tx * tx + ty * ty));
-            nx[i] = -ty * invL;
-            ny[i] = tx * invL;
         }
 
         byte r = (byte)Math.Clamp(colR * 255f, 0f, 255f);
@@ -219,121 +233,132 @@ sealed class FftVisual : IDisposable
         byte b = (byte)Math.Clamp(colB * 255f, 0f, 255f);
         var trackCol = new SKColor(r, g, b);
 
-        // 1. 4-pass wide non-clipping Gaussian bloom at ~640x360: spreads far across the background smoothly.
+        // 1. Bloom chain (see the fields above).
         EnsureBloom(gr, w, h);
-        if (bloomSrc != null && bloomOut != null)
+        if (lineSurf != null)
         {
             float sx = bloomW / w, sy = bloomH / h;
+            // One path, not DrawPoints: a polygon of points is drawn as 1023 separate capped segments on the GPU.
             bloomPath.Rewind();
             bloomPath.MoveTo((px[0] - left) * sx, (py[0] - top) * sy);
-            for (int i = 1; i < Pts; i++)
-                bloomPath.LineTo((px[i] - left) * sx, (py[i] - top) * sy);
-
-            var bc = bloomSrc.Canvas;
-            bc.Clear(SKColors.Transparent);
+            for (int i = 1; i < Pts; i++) bloomPath.LineTo((px[i] - left) * sx, (py[i] - top) * sy);
+            var lc = lineSurf.Canvas;
+            lc.Clear(SKColors.Transparent);
             bloomDrawPaint.Color = trackCol;
-            bc.DrawPath(bloomPath, bloomDrawPaint);
+            bloomDrawPaint.StrokeWidth = 2.2f * sx * 2;
+            lc.DrawPath(bloomPath, bloomDrawPaint);
 
-            var bo = bloomOut.Canvas;
-            bo.Clear(SKColors.Transparent);
-            using (var srcSnap = bloomSrc.Snapshot())
+            // Down: each level = the previous one at half size, blurred (one draw).
+            SKImage prev = lineSurf.Snapshot();
+            for (int k = 0; k < Levels; k++)
             {
-                blurPaint.ImageFilter = blur1;
-                blurPaint.Color = SKColors.White.WithAlpha(92);  // 0.36 tight glow
-                bo.DrawImage(srcSnap, 0, 0, blurPaint);
-
-                blurPaint.ImageFilter = blur2;
-                blurPaint.Color = SKColors.White.WithAlpha(82);  // 0.32 mid halo
-                bo.DrawImage(srcSnap, 0, 0, blurPaint);
-
-                blurPaint.ImageFilter = blur3;
-                blurPaint.Color = SKColors.White.WithAlpha(68);  // 0.27 wide spread
-                bo.DrawImage(srcSnap, 0, 0, blurPaint);
-
-                blurPaint.ImageFilter = blur4;
-                blurPaint.Color = SKColors.White.WithAlpha(44);  // 0.17 far atmospheric aura
-                bo.DrawImage(srcSnap, 0, 0, blurPaint);
-                blurPaint.ImageFilter = null;
+                var cv = level[k].Canvas;
+                cv.Clear(SKColors.Transparent);
+                blurPaint.ImageFilter = blurs[k];
+                cv.DrawImage(prev, new SKRect(0, 0, Width(level[k]), Height(level[k])), blurPaint);
+                prev.Dispose();
+                prev = level[k].Snapshot();
             }
-
-            using var outSnap = bloomOut.Snapshot();
+            prev.Dispose();
+            blurPaint.ImageFilter = null;
+            // Up: add every level, tinted, into the one above it, smallest first; level 0 gets its own tint last.
+            for (int k = Levels - 1; k > 0; k--)
+            {
+                using var small = level[k].Snapshot();
+                addPaint.ColorFilter = tints[k];
+                level[k - 1].Canvas.DrawImage(small, new SKRect(0, 0, Width(level[k - 1]), Height(level[k - 1])), addPaint);
+            }
+            addPaint.ColorFilter = null;
             blitPaint.Color = SKColors.White.WithAlpha((byte)Math.Clamp(255f * vis, 0, 255));
-            c.DrawImage(outSnap, new SKRect(left, top, right, bottom), blitPaint);
+            blitPaint.ColorFilter = tint0;
+            using var all = level[0].Snapshot();
+            c.DrawImage(all, new SKRect(left, top, right, bottom), blitPaint);
         }
 
-        // 2. One crisp uniform 2.5 px core line (1024 pts, solid core + 1 px AA edges) drawn cleanly on top.
+        // 2. One crisp 2.5 px core line with 1 px anti-aliased edges, as indexed triangles.
         float sc = Math.Clamp(h / 1080f, 0.9f, 1.3f);
         byte cr = (byte)Math.Clamp((colR + (1f - colR) * 0.38f) * 255f, 0f, 255f);
         byte cg = (byte)Math.Clamp((colG + (1f - colG) * 0.38f) * 255f, 0f, 255f);
         byte cb = (byte)Math.Clamp((colB + (1f - colB) * 0.38f) * 255f, 0f, 255f);
         var core = new SKColor(cr, cg, cb, (byte)Math.Clamp(0.95f * vis * 255f, 0f, 255f));
         EmitCoreLine(1.15f * sc, 2.0f * sc, core);
-        using (var cVerts = SKVertices.CreateCopy(SKVertexMode.Triangles, corePos, coreCol))
+        using (var cVerts = SKVertices.CreateCopy(SKVertexMode.Triangles, corePos, null, coreCol, CoreIdx))
             c.DrawVertices(cVerts, SKBlendMode.Modulate, corePaint);
     }
 
+    static int Width(SKSurface s) => s.Canvas.DeviceClipBounds.Width;
+    static int Height(SKSurface s) => s.Canvas.DeviceClipBounds.Height;
+
     void EnsureBloom(GRContext gr, float w, float h)
     {
-        float scale = MathF.Min(0.30f, 640f / MathF.Max(w, h));
-        int bw = Math.Max(160, (int)MathF.Round(w * scale));
-        int bh = Math.Max(90, (int)MathF.Round(h * scale));
-        bool reset = !ReferenceEquals(gr, lastGr);
-        if (reset || bw != bloomW || bh != bloomH || bloomSrc == null)
+        int bw = Math.Max(64, (int)MathF.Round(w / 2)), bh = Math.Max(36, (int)MathF.Round(h / 2));
+        if (ReferenceEquals(gr, lastGr) && bw == bloomW && bh == bloomH && lineSurf != null) return;
+        DisposeSurfaces();
+        SKSurface Make(int sw, int sh)
         {
-            bloomSrc?.Dispose(); bloomOut?.Dispose();
-            var info = new SKImageInfo(bw, bh, SKColorType.Rgba8888, SKAlphaType.Premul);
-            bloomSrc = gr != null ? SKSurface.Create(gr, false, info) : SKSurface.Create(info);
-            bloomOut = gr != null ? SKSurface.Create(gr, false, info) : SKSurface.Create(info);
-            bloomW = bw; bloomH = bh;
-            lastGr = gr;
+            var info = new SKImageInfo(Math.Max(2, sw), Math.Max(2, sh), SKColorType.Rgba8888, SKAlphaType.Premul);
+            return gr != null ? SKSurface.Create(gr, false, info) : SKSurface.Create(info);
         }
+        lineSurf = Make(bw, bh);
+        float total = 0;
+        for (int k = 0; k < Levels; k++)
+        {
+            // Level 0 keeps the line buffer's size; every next level is half of the one before.
+            level[k] = Make(bw >> Math.Max(0, k), bh >> Math.Max(0, k));
+            // UE's size is a kernel width in percent of the screen. The blur is specified in the source image's
+            // pixels (one level up, twice this level's size) and the levels blur on top of each other, so take
+            // away what the earlier levels already spread.
+            float want = BloomSize[k] / 100f * w / 2f / 2f;           // sigma in line-buffer pixels
+            float add = MathF.Sqrt(Math.Max(0.36f * (1 << k) * (1 << k), want * want - total * total));
+            total = MathF.Sqrt(total * total + add * add);
+            float srcPx = add / (k == 0 ? 1 : 1 << (k - 1));          // in the previous level's pixels
+            blurs[k]?.Dispose();
+            using (var blur = SKImageFilter.CreateBlur(srcPx, srcPx))
+            {
+                // Halving a thin line halves its brightness and an 8-bit buffer has no HDR headroom: give it back.
+                float g = k == 0 ? 1 : 2;
+                using var keep = SKColorFilter.CreateColorMatrix(new float[] { g, 0, 0, 0, 0, 0, g, 0, 0, 0, 0, 0, g, 0, 0, 0, 0, 0, g, 0 });
+                blurs[k] = SKImageFilter.CreateColorFilter(keep, blur);
+            }
+            // Level k reaches the screen through the up-adds of every level above it, so its own step carries the
+            // ratio to the previous tint; the absolute scale (tint 0 x intensity) is applied in the final blit.
+            float t = k == 0 ? 1 : BloomTint[k] / BloomTint[k - 1];
+            tints[k]?.Dispose();
+            tints[k] = SKColorFilter.CreateColorMatrix(new float[] { t, 0, 0, 0, 0, 0, t, 0, 0, 0, 0, 0, t, 0, 0, 0, 0, 0, t, 0 });
+        }
+        float t0 = BloomTint[0] * BloomIntensity;
+        tint0?.Dispose();
+        tint0 = SKColorFilter.CreateColorMatrix(new float[] { t0, 0, 0, 0, 0, 0, t0, 0, 0, 0, 0, 0, t0, 0, 0, 0, 0, 0, 1, 0 });
+        bloomW = bw; bloomH = bh; lastGr = gr;
+    }
+
+    void DisposeSurfaces()
+    {
+        lineSurf?.Dispose(); lineSurf = null;
+        for (int k = 0; k < Levels; k++) { level[k]?.Dispose(); level[k] = null; }
     }
 
     void EmitCoreLine(float innerHw, float outerHw, SKColor solid)
     {
-        var edge = solid.WithAlpha(0);
-        int v = 0;
-        for (int i = 0; i < Segs; i++)
+        if (solid != lastCore)
         {
-            float x0 = px[i], y0 = py[i], n0x = nx[i], n0y = ny[i];
-            float x1 = px[i + 1], y1 = py[i + 1], n1x = nx[i + 1], n1y = ny[i + 1];
-
-            var ol0 = new SKPoint(x0 - n0x * outerHw, y0 - n0y * outerHw);
-            var il0 = new SKPoint(x0 - n0x * innerHw, y0 - n0y * innerHw);
-            var ir0 = new SKPoint(x0 + n0x * innerHw, y0 + n0y * innerHw);
-            var or0 = new SKPoint(x0 + n0x * outerHw, y0 + n0y * outerHw);
-
-            var ol1 = new SKPoint(x1 - n1x * outerHw, y1 - n1y * outerHw);
-            var il1 = new SKPoint(x1 - n1x * innerHw, y1 - n1y * innerHw);
-            var ir1 = new SKPoint(x1 + n1x * innerHw, y1 + n1y * innerHw);
-            var or1 = new SKPoint(x1 + n1x * outerHw, y1 + n1y * outerHw);
-
-            corePos[v] = ol0; coreCol[v++] = edge;
-            corePos[v] = il0; coreCol[v++] = solid;
-            corePos[v] = ol1; coreCol[v++] = edge;
-            corePos[v] = il0; coreCol[v++] = solid;
-            corePos[v] = il1; coreCol[v++] = solid;
-            corePos[v] = ol1; coreCol[v++] = edge;
-
-            corePos[v] = il0; coreCol[v++] = solid;
-            corePos[v] = ir0; coreCol[v++] = solid;
-            corePos[v] = il1; coreCol[v++] = solid;
-            corePos[v] = ir0; coreCol[v++] = solid;
-            corePos[v] = ir1; coreCol[v++] = solid;
-            corePos[v] = il1; coreCol[v++] = solid;
-
-            corePos[v] = ir0; coreCol[v++] = solid;
-            corePos[v] = or0; coreCol[v++] = edge;
-            corePos[v] = ir1; coreCol[v++] = solid;
-            corePos[v] = or0; coreCol[v++] = edge;
-            corePos[v] = or1; coreCol[v++] = edge;
-            corePos[v] = ir1; coreCol[v++] = solid;
+            var edge = solid.WithAlpha(0);
+            for (int i = 0; i < Pts; i++) { coreCol[i * 4] = edge; coreCol[i * 4 + 1] = solid; coreCol[i * 4 + 2] = solid; coreCol[i * 4 + 3] = edge; }
+            lastCore = solid;
+        }
+        for (int i = 0; i < Pts; i++)
+        {
+            int i0 = i > 0 ? i - 1 : 0, i1 = i < Pts - 1 ? i + 1 : Pts - 1;
+            float tx = px[i1] - px[i0], ty = py[i1] - py[i0];
+            float il = 1f / MathF.Max(1e-5f, MathF.Sqrt(tx * tx + ty * ty));
+            float nx = -ty * il, ny = tx * il, x = px[i], y = py[i];
+            int v = i * 4;
+            corePos[v] = new SKPoint(x - nx * outerHw, y - ny * outerHw);
+            corePos[v + 1] = new SKPoint(x - nx * innerHw, y - ny * innerHw);
+            corePos[v + 2] = new SKPoint(x + nx * innerHw, y + ny * innerHw);
+            corePos[v + 3] = new SKPoint(x + nx * outerHw, y + ny * outerHw);
         }
     }
 
-    public void Dispose()
-    {
-        bloomSrc?.Dispose();
-        bloomOut?.Dispose();
-    }
+    public void Dispose() => DisposeSurfaces();
 }

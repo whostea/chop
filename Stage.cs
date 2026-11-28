@@ -1280,6 +1280,19 @@ sealed partial class Stage
     // ---------- test hooks ----------
 
     public bool Idle => loading.Count == 0 && pending.Count == 0;
+    /// <summary>Times the background visualiser alone: n updates + draws onto c (w x h). Returns ms per frame.</summary>
+    public double BenchFft(SKCanvas c, float w, float h, int n)
+    {
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < n; i++)
+        {
+            fft.Update(Player, 1 / 240f, true, new SKColor(92, 200, 255));
+            c.Clear(Th.Bg);
+            fft.Draw(c, 0, 0, w, h, null);
+        }
+        c.Flush();
+        return sw.Elapsed.TotalMilliseconds / n;
+    }
     public string Stats => RenderStats();
     public void TestApply(Action<Node> f, bool structural) { foreach (var n in P.Nodes) n.Selected = true; ApplyNodes(null, f, structural); }
     public void Press(Key k, bool ctrl = false) { this.ctrl = ctrl; shift = alt = false; OnKey(k); this.ctrl = false; }

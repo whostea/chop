@@ -34,6 +34,7 @@ static class Program
             //   --updatetest report.txt     checks GitHub for a newer release and swaps this exe for it
             if (args.Length >= 3 && args[0] == "--selftest") return Tests.SelfTest(args[1], args[2..]);
             if (args.Length >= 3 && args[0] == "--shot") return Tests.Shot(args[1], args[2..]);
+            if (args.Length >= 3 && args[0] == "--fftbench") return Tests.FftBench(args[1], args[2..]);
             if (args.Length >= 2 && args[0] == "--updatetest") return Tests.UpdateTest(args[1]);
         }
         catch (Exception ex)
@@ -42,6 +43,7 @@ static class Program
             return 1;
         }
         Updater.Cleanup();
+        if (Environment.GetEnvironmentVariable("CHOP_FFT") is string fv) { Cfg.ReadOnly = true; Cfg.I.BackgroundFft = fv == "1"; } // profiling
         StartFiles = args.Where(File.Exists).ToArray();
         AppBuilder.Configure<App>()
             .UsePlatformDetect()
@@ -200,7 +202,10 @@ sealed class Surface : Control, IHost
             using var lease = feature.Lease();
             float w = (float)EffectiveSize.X, h = (float)EffectiveSize.Y;
             if (w <= 0 || h <= 0) return;
+            long t0 = Stopwatch.GetTimestamp();
             bool more = s.Stage.Frame(lease.SkCanvas, w, h, lease.GrContext);
+            if (DumpPath != null && GpuSync && lease.GrContext != null) lease.GrContext.Flush(true, true); // wait for the GPU: frame cost incl. GPU
+            if (DumpPath != null) { long dtk = Stopwatch.GetTimestamp() - t0; s.StageTicks += dtk; if (s.autoStarted && s.frameMs.Count < 100000) s.frameMs.Add(dtk * 1000.0 / Stopwatch.Frequency); if (AutoPlay && !s.autoStarted && s.Stage.P.Nodes.Count > 0 && s.Stage.Idle) { s.autoStarted = true; s.Stage.TogglePlay(); s.StageTicks = 0; s.frameMs.Clear(); s.frames = 0; s.up.Restart(); } }
             if (s.Dump(lease)) more = true;
             if (more && !scheduled)
             {
@@ -214,6 +219,10 @@ sealed class Surface : Control, IHost
     // This checks the whole windowed path (render thread, input queue, scaling) without capturing the screen.
     static readonly string DumpPath = Environment.GetEnvironmentVariable("CHOP_DUMP");
     readonly Stopwatch up = Stopwatch.StartNew(); int frames; bool dumped;
+    // CHOP_AUTOPLAY=1 with CHOP_DUMP: start playback once the files are in, so the frame cost is measured while playing.
+    static readonly bool AutoPlay = Environment.GetEnvironmentVariable("CHOP_AUTOPLAY") == "1";
+    bool autoStarted; long StageTicks; readonly List<double> frameMs = new();
+    static readonly bool GpuSync = Environment.GetEnvironmentVariable("CHOP_GPUSYNC") == "1";
 
     bool Dump(ISkiaSharpApiLease lease)
     {
@@ -229,12 +238,14 @@ sealed class Surface : Control, IHost
             using var img = surf?.Snapshot();
             using var data = img?.Encode(SKEncodedImageFormat.Png, 100);
             if (data != null) File.WriteAllBytes(DumpPath, data.ToArray());
-            File.WriteAllText(DumpPath + ".txt", $"frames {frames} in {sec:0.00} s = {frames / sec:0} fps, control {Bounds.Width}x{Bounds.Height}, surface {img?.Width}x{img?.Height}, nodes {Stage.P.Nodes.Count}");
+            File.WriteAllText(DumpPath + ".txt", $"frames {frames} in {sec:0.00} s = {frames / sec:0} fps, control {Bounds.Width}x{Bounds.Height}, surface {img?.Width}x{img?.Height}, nodes {Stage.P.Nodes.Count}, Stage.Frame {StageTicks * 1000.0 / Stopwatch.Frequency / Math.Max(1, frames):0.000} ms/frame, playing {Stage.Player.Playing}, frame ms median {Pct(0.5):0.000} p95 {Pct(0.95):0.000} (gpu sync {GpuSync})");
         }
         catch (Exception ex) { File.WriteAllText(DumpPath + ".txt", ex.ToString()); }
         Dispatcher.UIThread.Post(() => window.Close());
         return true;
     }
+
+    double Pct(double q) { if (frameMs.Count == 0) return 0; var a = frameMs.ToArray(); Array.Sort(a); return a[(int)(q * (a.Length - 1))]; }
 
     public void Frame()
     {
@@ -580,6 +591,27 @@ static class Tests
         int b2 = mix.Built;
         n.Mute = true; float s4 = Pull(4);
         return $"live edits on a 440 Hz sine (biggest step between samples; the sine itself has {natural:0.0000}): gain/trim right/fade {s1:0.0000}, trim left {s2:0.0000}, voices rebuilt {b1 - b0}; move {s3:0.0000}, voices rebuilt {b2 - b1}; mute {s4:0.0000}";
+    }
+
+    /// <summary>Background visualiser cost on its own (CPU raster, 1920x1080), plus one frame of it as an image.</summary>
+    public static int FftBench(string png, string[] files)
+    {
+        Cfg.ReadOnly = true;
+        using var surf = SKSurface.Create(new SKImageInfo(W, H));
+        var s = new Stage { Host = new NoHost(), TestMode = true };
+        s.Player.Prefer = "none";
+        s.Frame(surf.Canvas, W, H);
+        s.DropFiles(new[] { files[0] }, 260, 200, false);
+        WaitLoaded(s, surf);
+        s.P.Cursor = s.P.Nodes[0].Pos + 20;
+        s.TogglePlay(); Run(s, surf, 0.5);
+        using var big = SKSurface.Create(new SKImageInfo(1920, 1080));
+        s.BenchFft(big.Canvas, 1920, 1080, 30); // warm up
+        double ms = s.BenchFft(big.Canvas, 1920, 1080, 300);
+        using (var img = big.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png, data.ToArray());
+        s.TogglePlay();
+        File.WriteAllText(png + ".txt", $"visualiser update+draw: {ms:0.000} ms per frame at 1920x1080 (CPU raster)");
+        return 0;
     }
 
     public static int Shot(string png, string[] files)
