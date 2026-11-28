@@ -8,7 +8,7 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
-using Avalonia.Rendering.SceneGraph;
+using Avalonia.Rendering.Composition;
 using Avalonia.Skia;
 using Avalonia.Styling;
 using Avalonia.Themes.Fluent;
@@ -43,7 +43,19 @@ static class Program
         }
         Updater.Cleanup();
         StartFiles = args.Where(File.Exists).ToArray();
-        AppBuilder.Configure<App>().UsePlatformDetect().StartWithClassicDesktopLifetime(args);
+        AppBuilder.Configure<App>()
+            .UsePlatformDetect()
+            .With(new Win32PlatformOptions
+            {
+                CompositionMode = new[]
+                {
+                    Win32CompositionMode.LowLatencyDxgiSwapChain,
+                    Win32CompositionMode.WinUIComposition,
+                    Win32CompositionMode.DirectComposition,
+                    Win32CompositionMode.RedirectionSurface,
+                }
+            })
+            .StartWithClassicDesktopLifetime(args);
         return 0;
     }
 }
@@ -87,7 +99,10 @@ sealed class Surface : Control, IHost
 {
     public readonly Stage Stage = new();
     readonly Window window;
-    int framePending;
+    static readonly IBrush BgBrush = new SolidColorBrush(Color.FromRgb(11, 12, 15));
+    static readonly object Wake = new();
+    CompositionCustomVisual visual;
+    int wakePending;
     PointerPressedEventArgs lastPress; Point lastPos;
     string[] dragFiles;
 
@@ -107,6 +122,30 @@ sealed class Surface : Control, IHost
             if (f != null) Stage.Push(new In { Kind = InKind.Drop, X = (float)p.X, Y = (float)p.Y, Files = f, Shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift) });
             window.Activate();
         });
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        var comp = ElementComposition.GetElementVisual(this)?.Compositor;
+        if (comp == null || visual != null) return;
+        visual = comp.CreateCustomVisual(new VisualHandler(this));
+        visual.Size = new Vector(Bounds.Width, Bounds.Height);
+        ElementComposition.SetElementChildVisual(this, visual);
+        visual.SendHandlerMessage(Wake);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        visual?.SendHandlerMessage(false);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        var s = base.ArrangeOverride(finalSize);
+        if (visual != null) { visual.Size = new Vector(s.Width, s.Height); visual.SendHandlerMessage(Wake); }
+        return s;
     }
 
     public void Start()
@@ -134,21 +173,40 @@ sealed class Surface : Control, IHost
 
     // ---------- rendering ----------
 
-    public override void Render(DrawingContext context) => context.Custom(new Op(new Rect(Bounds.Size), this));
+    // Keep the control hit-testable across the full window; the custom composition visual paints at native 240 Hz on the render thread.
+    public override void Render(DrawingContext context) => context.FillRectangle(BgBrush, new Rect(Bounds.Size));
 
-    sealed class Op(Rect bounds, Surface s) : ICustomDrawOperation
+    sealed class VisualHandler(Surface s) : CompositionCustomVisualHandler
     {
-        public Rect Bounds => bounds;
-        public bool HitTest(Point p) => true;
-        public bool Equals(ICustomDrawOperation other) => false;
-        public void Dispose() { }
-        public void Render(ImmediateDrawingContext context)
+        bool running = true, scheduled;
+
+        public override void OnMessage(object message)
         {
+            if (message is bool on) running = on;
+            if (running) Invalidate();
+        }
+
+        public override void OnAnimationFrameUpdate()
+        {
+            scheduled = false;
+            if (running) Invalidate();
+        }
+
+        public override void OnRender(ImmediateDrawingContext context)
+        {
+            if (!running) return;
             var feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
             if (feature == null) return;
             using var lease = feature.Lease();
-            if (s.Stage.Frame(lease.SkCanvas, (float)bounds.Width, (float)bounds.Height)) s.Frame();
-            s.Dump(lease);
+            float w = (float)EffectiveSize.X, h = (float)EffectiveSize.Y;
+            if (w <= 0 || h <= 0) return;
+            bool more = s.Stage.Frame(lease.SkCanvas, w, h, lease.GrContext);
+            if (s.Dump(lease)) more = true;
+            if (more && !scheduled)
+            {
+                scheduled = true;
+                RegisterForNextAnimationFrameUpdate();
+            }
         }
     }
 
@@ -157,12 +215,13 @@ sealed class Surface : Control, IHost
     static readonly string DumpPath = Environment.GetEnvironmentVariable("CHOP_DUMP");
     readonly Stopwatch up = Stopwatch.StartNew(); int frames; bool dumped;
 
-    void Dump(ISkiaSharpApiLease lease)
+    bool Dump(ISkiaSharpApiLease lease)
     {
         frames++;
-        if (DumpPath == null || dumped) { if (DumpPath != null) Frame(); return; }
-        Frame();
-        if (up.Elapsed.TotalSeconds < 3.5) return;
+        if (DumpPath == null) return false;
+        if (dumped) return true;
+        if (up.Elapsed.TotalSeconds < 3.5) return true;
+        double sec = up.Elapsed.TotalSeconds;
         dumped = true;
         try
         {
@@ -170,16 +229,19 @@ sealed class Surface : Control, IHost
             using var img = surf?.Snapshot();
             using var data = img?.Encode(SKEncodedImageFormat.Png, 100);
             if (data != null) File.WriteAllBytes(DumpPath, data.ToArray());
-            File.WriteAllText(DumpPath + ".txt", $"frames {frames} in {up.Elapsed.TotalSeconds:0.00} s = {frames / up.Elapsed.TotalSeconds:0} fps, control {Bounds.Width}x{Bounds.Height}, surface {img?.Width}x{img?.Height}, nodes {Stage.P.Nodes.Count}");
+            File.WriteAllText(DumpPath + ".txt", $"frames {frames} in {sec:0.00} s = {frames / sec:0} fps, control {Bounds.Width}x{Bounds.Height}, surface {img?.Width}x{img?.Height}, nodes {Stage.P.Nodes.Count}");
         }
         catch (Exception ex) { File.WriteAllText(DumpPath + ".txt", ex.ToString()); }
         Dispatcher.UIThread.Post(() => window.Close());
+        return true;
     }
 
     public void Frame()
     {
-        if (Interlocked.Exchange(ref framePending, 1) != 0) return;
-        Dispatcher.UIThread.Post(() => { framePending = 0; InvalidateVisual(); }, DispatcherPriority.Render);
+        if (visual == null) return;
+        if (Dispatcher.UIThread.CheckAccess()) { visual.SendHandlerMessage(Wake); return; }
+        if (Interlocked.Exchange(ref wakePending, 1) != 0) return;
+        Dispatcher.UIThread.Post(() => { wakePending = 0; visual?.SendHandlerMessage(Wake); }, DispatcherPriority.Render);
     }
 
     // ---------- input ----------

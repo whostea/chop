@@ -59,6 +59,16 @@ sealed partial class Stage
         if (xb < W && P.Nodes.Count > 0) c.DrawRect(Math.Max(xb, SB), RulerH, W - Math.Max(xb, SB), H - RulerH, paint);
     }
 
+    void DrawFft(GRContext gr)
+    {
+        if (!fft.Active) return;
+        var c = ui.C;
+        c.Save();
+        c.ClipRect(new SKRect(SB, RulerH, W, H));
+        fft.Draw(c, SB, RulerH, W, H, gr);
+        c.Restore();
+    }
+
     // ---------- inline text ----------
 
     /// <summary>The text being typed, with its caret (or the select-all highlight). Returns the width.</summary>
@@ -116,6 +126,22 @@ sealed partial class Stage
         uint h = 2166136261;
         foreach (char ch in n.Clip.Path) h = (h ^ ch) * 16777619;
         return n.Mute ? new SKColor(96, 102, 114) : SKColor.FromHsl(h % 360, 72, 64);
+    }
+
+    /// <summary>Color of the currently playing node(s) under the playhead, gain-weighted when overlapping.</summary>
+    SKColor? ActiveTrackColor()
+    {
+        double t = P.Cursor;
+        float r = 0, g = 0, b = 0, wSum = 0;
+        foreach (var n in P.Nodes)
+        {
+            if (n.Mute || t < n.Pos || t >= n.End) continue;
+            float w = MathF.Max(0.05f, Db.Gain(n.GainDb));
+            var c = NodeColor(n);
+            r += c.Red * w; g += c.Green * w; b += c.Blue * w; wSum += w;
+        }
+        if (wSum <= 0) return null;
+        return new SKColor((byte)Math.Clamp(r / wSum, 0, 255), (byte)Math.Clamp(g / wSum, 0, 255), (byte)Math.Clamp(b / wSum, 0, 255));
     }
 
     void DrawNodes()
@@ -861,7 +887,7 @@ sealed partial class Stage
     void DrawSettings(float a)
     {
         var c = ui.C;
-        var card = SKRect.Create((W - 500) / 2, (H - 470) / 2, 500, 470);
+        var card = SKRect.Create((W - 500) / 2, (H - 510) / 2, 500, 510);
         if (ui.Pressed && settings && !card.Contains(mx, my)) { settings = false; ui.Pressed = false; }
         using var lp = new SKPaint { Color = SKColors.White.WithAlpha((byte)(255 * Math.Clamp(a, 0, 1))) };
         c.SaveLayer(lp);
@@ -900,6 +926,10 @@ sealed partial class Stage
         if (kb[ki] != cfg.Mp3Kbps) { cfg.Mp3Kbps = kb[ki]; dirty = true; }
         y += 50;
 
+        ui.Text("Background FFT", x0, y, 12.5f, Th.Text);
+        bool fftOn = ui.Switch("sfft", new SKRect(right - 46, y - 13, right, y + 13), cfg.BackgroundFft);
+        if (fftOn != cfg.BackgroundFft) { cfg.BackgroundFft = fftOn; dirty = true; }
+        y += 40;
         ui.Text("Check for updates on start", x0, y, 12.5f, Th.Text);
         bool cu = ui.Switch("scheck", new SKRect(right - 46, y - 13, right, y + 13), cfg.CheckUpdates);
         if (cu != cfg.CheckUpdates) { cfg.CheckUpdates = cu; dirty = true; }

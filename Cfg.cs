@@ -15,6 +15,7 @@ sealed class Cfg
     public bool Normalize { get; set; }
     public bool Loop { get; set; }
     public double MonitorDb { get; set; }
+    public bool BackgroundFft { get; set; } = true;
     public bool CheckUpdates { get; set; } = true;
     public bool AutoInstall { get; set; }
 

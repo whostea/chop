@@ -83,6 +83,7 @@ sealed partial class Stage
     double playFrom; bool wasPlaying; bool loop = Cfg.I.Loop;
     readonly Spring meterL = new(0, 400, 1), meterR = new(0, 400, 1);
     float peakHoldL, peakHoldR;
+    readonly FftVisual fft = new();
 
     // files
     readonly List<(Clip c, double t, float y)> pending = new();
@@ -108,7 +109,7 @@ sealed partial class Stage
     // ---------- frame ----------
 
     /// <summary>Consume input, advance animations and draw. Returns true when another frame is needed.</summary>
-    public bool Frame(SKCanvas c, float w, float h)
+    public bool Frame(SKCanvas c, float w, float h, GRContext gr = null)
     {
         lock (Sync)
         {
@@ -130,6 +131,7 @@ sealed partial class Stage
             c.Save();
             c.ClipRect(new SKRect(SB, 0, W, H));
             DrawGrid();
+            DrawFft(gr);
             DrawComments();
             DrawNodes();
             DrawOverlays();
@@ -140,7 +142,7 @@ sealed partial class Stage
             UpdateTitle();
             Editing = edit != null;
             if (edit != null) Anim.Busy = true; // the caret blinks
-            return Anim.Busy || queue.Count > 0 || Player.Playing || loading.Count > 0 || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None;
+            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || loading.Count > 0 || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None;
         }
     }
 
@@ -544,6 +546,7 @@ sealed partial class Stage
         if (playing) { P.Cursor = Player.Pos; Anim.Busy = true; }
         else if (wasPlaying) { Player.Stop(); P.Cursor = playFrom; SchedulePre(); } // ran into the end marker
         wasPlaying = playing;
+        fft.Update(Player, dt, Cfg.I.BackgroundFft, playing ? ActiveTrackColor() : null);
         float l = playing ? Player.PeakL : 0, r = playing ? Player.PeakR : 0;
         Player.ResetPeaks();
         // Instant attack, eased release: the usual peak-meter ballistics.

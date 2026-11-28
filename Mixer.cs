@@ -37,6 +37,8 @@ sealed class Mixer : ISampleProvider
 
     /// <summary>Offline renders run voices of one block in parallel; live playback stays on the audio thread.</summary>
     public bool Offline;
+    /// <summary>Optional lock-free sample tap for the live background FFT.</summary>
+    public AudioTap Tap;
     public long EndFrame;
     public volatile bool Wrapped;
     public volatile float PeakL, PeakR;
@@ -182,6 +184,7 @@ sealed class Mixer : ISampleProvider
                 cur += n; done += n;
             }
             Interlocked.Exchange(ref stamp, Stopwatch.GetTimestamp());
+            Tap?.Commit();
         }
         PeakL = Math.Max(PeakL, pl); PeakR = Math.Max(PeakR, pr);
         return done * 2;
@@ -277,6 +280,7 @@ sealed class Mixer : ISampleProvider
             l = Math.Abs(l); r = Math.Abs(r);
             if (l > pl) pl = l; if (r > pr) pr = r;
         }
+        Tap?.Write(o, n);
     }
 }
 

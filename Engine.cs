@@ -218,6 +218,8 @@ sealed class Player : IDisposable
     public string Prefer = Environment.GetEnvironmentVariable("CHOP_AUDIO");
 
     public bool Playing => output != null && !output.Ended;
+    public AudioTap Tap => mix?.Tap;
+    public double Latency => output?.Latency ?? 0;
     public float PeakL => mix?.PeakL ?? 0;
     public float PeakR => mix?.PeakR ?? 0;
     public void ResetPeaks() { if (mix != null) { mix.PeakL = 0; mix.PeakR = 0; } }
@@ -225,7 +227,7 @@ sealed class Player : IDisposable
     public void Play(Project p, double fromSec, double end, double loopA, double loopB)
     {
         Stop();
-        mix = new Mixer(p.Rate);
+        mix = new Mixer(p.Rate) { Tap = new AudioTap(p.Rate) };
         mix.Load(p);
         mix.SetRange(end, loopA, loopB);
         mix.Seek((long)Math.Round(fromSec * p.Rate));
