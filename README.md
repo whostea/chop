@@ -13,7 +13,8 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 - **Per-node speed 0.5× – 2×.** `keep pitch` off is classic nightcore (pitch follows speed); on keeps the pitch (time-stretch). Plus pitch shift ±12 semitones, gain, mute, fades, trim, split, duplicate, rename. Full undo/redo.
 - **Speed zones.** Press `Z` for a zone node: between its edges the whole project plays faster or slower along a Bézier curve you draw inside it (0.5× – 2×), with the pitch kept. The tracks themselves never stretch; the playhead just runs through that stretch of time at the curve's speed, and the export follows it.
 - **Images and videos.** Drop pictures, GIFs or videos (silent, looping) next to the audio as references; move and resize them like nodes.
-- **Glass controls.** Transport, volume and settings sit in a dock at the bottom; right-click a node or a zone and its controls slide up above it.
+- **Automation curves.** Right-click a node: its panel opens right under it with speed, pitch and gain, and a curve editor running along the node's own length for **gain, pan, low-pass and high-pass** — Bézier points with handles, heard live and rendered into the export.
+- **Glass dock.** Transport, volume, snapping and settings sit in a dock at the bottom. Drag the zone button onto the canvas to drop a speed zone where you want it.
 - **Notes and comments.** `M` pins a note to the timeline at the playhead, `C` wraps the selection in a titled frame that moves everything inside it.
 - **Edits never click.** Changing gain, fades or a trim while playing keeps the running voices; anything that really moves the sound is cross-faded over a few milliseconds.
 - **Two volumes.** `master` is part of the mix and of the export; `app` only changes what you hear.
@@ -29,9 +30,10 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Add audio, images, video | drop files on the canvas (hold `Shift` to stack them as a column), or `Ctrl+O` |
 | Pan / zoom | right or middle drag / wheel (both axes, at the cursor). `Shift`+wheel: scroll time, `Ctrl`/`Alt`+wheel: scroll up and down |
 | Node height | drag a node's bottom edge |
-| Controls of a node or zone | right-click it (without dragging). `Esc` closes |
+| Controls and curves of a node or zone | right-click it (without dragging): the panel opens under it. Pick gain / pan / low-pass / high-pass; click in the curve to add a point, drag points and the selected point's handles (`Alt` breaks the tangent), double-click a point to remove it. `Esc` closes |
+| Snapping | the magnet in the dock (off by default); `Shift` flips it while dragging |
 | Frame everything / the selection | `F` |
-| Move a node | drag it. `Alt`: leave a copy behind, `Shift`: no snapping |
+| Move a node | drag it. `Alt`: leave a copy behind |
 | Trim / fade | drag a node's edge / the dots in its top corners |
 | Select | click, `Ctrl`/`Shift`+click, or drag a box on empty space |
 | Playhead | click empty space or the ruler; drag on the ruler to scrub |
@@ -43,7 +45,7 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Rename | `F2`, or double-click a node's name |
 | Note on the timeline | `M` at the playhead, then type. Drag the flag to move it, double-click to rename, `Del` removes it |
 | Comment frame | `C` around the selection (or at the mouse). Drag the title to move it with its nodes, the corner to resize |
-| Speed zone | `Z` (under the selection, or at the playhead). Drag its header to move it, its edges to resize; click inside to add a curve point, drag points up (faster) or down (slower), drag a selected point's handles (`Alt` breaks the tangent), double-click a point to remove it |
+| Speed zone | `Z`, the zone button, or drag that button onto the canvas. Drag the zone to move it, its edges to resize; its speed curve is edited in its panel (right-click or double-click it) |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Speed, pitch, gain | right-click the node |
 | Drag the result out | drag the `DRAG OUT` button; a plain click or `Ctrl+C` copies it as a file |

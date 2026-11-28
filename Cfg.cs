@@ -18,6 +18,8 @@ sealed class Cfg
     public bool BackgroundFft { get; set; } = true;
     public bool CheckUpdates { get; set; } = true;
     public bool AutoInstall { get; set; }
+    /// <summary>Snapping to edges, markers and rows (Shift inverts it while dragging).</summary>
+    public bool Snap { get; set; }
 
     static readonly string File_ = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Chop", "settings.json");
     public static Cfg I = Load();

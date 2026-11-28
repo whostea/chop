@@ -26,6 +26,65 @@ sealed class Mixer : ISampleProvider
         public readonly float[] Buf = new float[BlockFrames * 2];
         public float LastGain = -1, Out; public long A; public int M;
         public bool Started; public int Ramp, RampLeft, DieLeft;
+        // Automation state: filters keep their memory across blocks, gains ramp from the last value.
+        public Biquad LpL, LpR, HpL, HpR; public float AgL = -1, AgR = -1; public double LpHz, HpHz;
+    }
+
+    /// <summary>One RBJ biquad section (transposed direct form II), Butterworth Q.</summary>
+    struct Biquad
+    {
+        float b0, b1, b2, a1, a2, z1, z2;
+        public void Set(bool high, double hz, int rate)
+        {
+            double w = 2 * Math.PI * Math.Clamp(hz, 10, rate * 0.45) / rate, cs = Math.Cos(w), al = Math.Sin(w) / (2 * 0.70710678), a0 = 1 + al;
+            double k = high ? (1 + cs) / 2 : (1 - cs) / 2;
+            b0 = (float)(k / a0); b1 = (float)((high ? -(1 + cs) : 1 - cs) / a0); b2 = b0;
+            a1 = (float)(-2 * cs / a0); a2 = (float)((1 - al) / a0);
+        }
+        public float Run(float x)
+        {
+            float y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        }
+    }
+
+    const int AutoStep = 32;
+
+    /// <summary>Gain, pan and filter automation of one voice for this block, in place on its buffer.</summary>
+    void ApplyAuto(Voice v, Node s, int m)
+    {
+        bool lp = s.Auto[Fx.LowPass] is { Count: > 0 }, hp = s.Auto[Fx.HighPass] is { Count: > 0 };
+        bool gn = s.Auto[Fx.Gain] is { Count: > 0 }, pn = s.Auto[Fx.Pan] is { Count: > 0 };
+        double len = Math.Max(1e-6, s.Len);
+        var b = v.Buf;
+        for (int i0 = 0; i0 < m; i0 += AutoStep)
+        {
+            int n = Math.Min(AutoStep, m - i0);
+            double u = (v.A + i0 + n * 0.5 - v.ItemStart) / (double)rate / len;
+            if (lp) { double hz = Fx.Hz(s.AutoAt(Fx.LowPass, u)); if (hz != v.LpHz) { v.LpHz = hz; v.LpL.Set(false, hz, rate); v.LpR.Set(false, hz, rate); } }
+            if (hp) { double hz = Fx.Hz(s.AutoAt(Fx.HighPass, u)); if (hz != v.HpHz) { v.HpHz = hz; v.HpL.Set(true, hz, rate); v.HpR.Set(true, hz, rate); } }
+            float gl = 1, gr = 1;
+            if (gn) gl = gr = Fx.GainOf(s.AutoAt(Fx.Gain, (v.A + i0 + n - v.ItemStart) / (double)rate / len));
+            if (pn)
+            {
+                // Equal-power pan, unity in the centre.
+                double a = (Math.Clamp(s.AutoAt(Fx.Pan, (v.A + i0 + n - v.ItemStart) / (double)rate / len), -1, 1) + 1) * Math.PI / 4;
+                gl *= (float)(Math.Cos(a) * Math.Sqrt(2)); gr *= (float)(Math.Sin(a) * Math.Sqrt(2));
+            }
+            float l0 = v.AgL < 0 ? gl : v.AgL, r0 = v.AgR < 0 ? gr : v.AgR;
+            for (int i = 0; i < n; i++)
+            {
+                int k = (i0 + i) * 2;
+                float x = b[k], y = b[k + 1];
+                if (hp) { x = v.HpL.Run(x); y = v.HpR.Run(y); }
+                if (lp) { x = v.LpL.Run(x); y = v.LpR.Run(y); }
+                float t = (i + 1) / (float)n;
+                b[k] = x * (l0 + (gl - l0) * t); b[k + 1] = y * (r0 + (gr - r0) * t);
+            }
+            v.AgL = gl; v.AgR = gr;
+        }
     }
 
     readonly object sync = new();
@@ -214,6 +273,7 @@ sealed class Mixer : ISampleProvider
         foreach (var v in active)
         {
             var s = v.F;
+            if (s.HasAuto) ApplyAuto(v, s, v.M);
             float g1 = v.Live.Mute ? 0 : Db.Gain(v.Live.GainDb), g0 = v.LastGain < 0 ? g1 : v.LastGain;
             v.LastGain = g1;
             int m = v.M, oi = (int)(v.A - cur) * 2;

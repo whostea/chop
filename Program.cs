@@ -450,6 +450,23 @@ static class Tests
         Line("keep pitch 1.25: " + Dur(s.ExportFile()) + " · " + s.Stats);
         s.TestApply(n => { n.SetRate(1); n.KeepPitch = false; }, true);
 
+        // Automation: a gain curve down to silence and a low-pass sweep change what is rendered.
+        {
+            var nA = p.Nodes[0];
+            float Peak(string f) { using var wr = new NAudio.Wave.WaveFileReader(f); var rd = NAudio.Wave.WaveExtensionMethods.ToSampleProvider(wr); var buf = new float[1 << 16]; float pk = 0; int k; while ((k = rd.Read(buf, 0, buf.Length)) > 0) for (int i = 0; i < k; i++) pk = Math.Max(pk, Math.Abs(buf[i])); return pk; }
+            float p0 = Peak(s.ExportFile());
+            s.TestApply(n => n.Auto[Fx.Gain] = new List<ZPt> { new(0, -1), new(1, -1) }, true);
+            float p1 = Peak(s.ExportFile());
+            s.TestApply(n => n.Auto[Fx.Gain] = null, true);
+            s.TestApply(n => { var l = new List<ZPt> { new(0, 0.2), new(1, 0.2) }; n.Auto[Fx.LowPass] = l; }, true);
+            float p2 = Peak(s.ExportFile());
+            s.TestApply(n => { n.Auto[Fx.LowPass] = null; n.Auto[Fx.Pan] = new List<ZPt> { new(0, -1), new(1, -1) }; }, true);
+            string pf = s.ExportFile(); float pr = 0;
+            using (var wr = new NAudio.Wave.WaveFileReader(pf)) { var rd = NAudio.Wave.WaveExtensionMethods.ToSampleProvider(wr); var buf = new float[1 << 16]; int k; while ((k = rd.Read(buf, 0, buf.Length)) > 0) for (int i = 1; i < k; i += 2) pr = Math.Max(pr, Math.Abs(buf[i])); }
+            s.TestApply(n => n.Auto[Fx.Pan] = null, true);
+            Line($"automation: peak {p0:0.000}; gain curve at -inf -> {p1:0.0000}; low-pass at {Fx.HzText(Fx.Hz(0.2))} -> {p2:0.000}; pan hard left -> right channel peak {pr:0.0000}");
+        }
+
         // Speed zones: the export lasts the integral of 1 / speed, the pitch is kept, the tracks do not stretch.
         {
             double z0 = p.Nodes[0].Pos;
@@ -538,27 +555,48 @@ static class Tests
             Line($"right click: controls open {opened}; right drag: controls open {s.Ctx != null}");
             Run(s, surf, 1.0);
 
-            // Speed zone: Z adds one under the node; a click in its body adds a curve point, dragging bends it,
-            // and neither the zone nor the node moves.
+            // Speed zone: Z adds one under the node and opens its panel; dragging its body moves it; its curve is
+            // drawn in the panel under it (click adds a point, dragging bends it).
             s.Press(Key.Escape); foreach (var n in p.Nodes) n.Selected = n == n0;
             s.Press(Key.Z);
             var zn = p.Zones[^1];
+            Line($"Z: zone {zn.Len:0.000} s, panel open {s.Ctx == zn}");
+            s.Press(Key.Escape);
             s.Press(Key.F); Run(s, surf, 1.2);
-            double zt0 = zn.T0, np0 = n0.Pos; int pts0 = zn.Pts.Count;
+            double zt0 = zn.T0, np0 = n0.Pos;
             float zx = s.ScreenX(zn.T0 + zn.Len * 0.5), zy = s.ScreenY(zn.Y + zn.Hgt * 0.5);
             s.Mouse(surf.Canvas, W, H, InKind.Move, zx, zy);
             s.Mouse(surf.Canvas, W, H, InKind.Down, zx, zy);
-            for (int i = 1; i <= 6; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, zx, zy - i * 6);
-            s.Mouse(surf.Canvas, W, H, InKind.Up, zx, zy - 36);
+            for (int i = 1; i <= 5; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, zx + i * 20, zy);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, zx + 100, zy);
+            Line($"zone body dragged 100 px: moved {(zn.T0 - zt0) * s.Pps:0.0} px, node moved {n0.Pos - np0:0.000} s");
+            zx = s.ScreenX(zn.T0 + zn.Len * 0.5); zy = s.ScreenY(zn.Y + zn.Hgt * 0.5);
+            s.Mouse(surf.Canvas, W, H, InKind.Move, zx, zy);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, zx, zy, 1);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, zx, zy, 1);
+            Run(s, surf, 1.0);
+            var (ea, eu0, eu1) = s.Editor;
+            Line($"right click on the zone: panel open {s.Ctx == zn}, editor {ea.Width:0}x{ea.Height:0} px under the zone {ea.Top > s.ScreenY(zn.Bottom)}, aligned with it: u0 {eu0:0} vs {s.ScreenX(zn.T0):0}, u1 {eu1:0} vs {s.ScreenX(zn.T1):0}");
+            float ex = eu0 + (eu1 - eu0) * 0.5f, ey = ea.MidY;
+            s.Mouse(surf.Canvas, W, H, InKind.Move, ex, ey);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, ex, ey);
+            for (int i = 1; i <= 6; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, ex, ey - i * 6);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, ex, ey - 36);
             var (lo2, hi2) = zn.Range();
-            Line($"zone: {zn.Len:0.000} s under the node; click+drag up inside: points {pts0} -> {zn.Pts.Count}, speed {lo2:0.00}..{hi2:0.00}x, zone moved {zn.T0 - zt0:0.000} s, node moved {n0.Pos - np0:0.000} s, plays {SpeedZone.PlayTime(new[] { zn }, zn.T0, zn.T1):0.000} s");
-            float hx = s.ScreenX(zn.T0 + zn.Len * 0.2), hy = s.ScreenY(zn.Y) + 6;
-            s.Mouse(surf.Canvas, W, H, InKind.Move, hx, hy);
-            s.Mouse(surf.Canvas, W, H, InKind.Down, hx, hy);
-            for (int i = 1; i <= 5; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, hx + i * 20, hy);
-            s.Mouse(surf.Canvas, W, H, InKind.Up, hx + 100, hy);
-            Line($"zone header dragged 100 px: moved {(zn.T0 - zt0) * s.Pps:0.0} px, points still {zn.Pts.Count}");
-            s.Press(Key.Z, true); s.Press(Key.Z, true); s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H, null, surf);
+            Line($"click+drag up in the zone's curve: points {zn.Pts.Count}, speed {lo2:0.00}..{hi2:0.00}x, zone moved {zn.T0 - zt0 - 100 / s.Pps:0.000} s, plays {SpeedZone.PlayTime(new[] { zn }, zn.T0, zn.T1):0.000} s of {zn.Len:0.000}");
+
+            // Gain curve of a node, drawn in its panel.
+            s.Press(Key.Escape);
+            s.OpenControls(n0); Run(s, surf, 1.0);
+            s.SetLane(Fx.Gain); s.Frame(surf.Canvas, W, H, null, surf);
+            (ea, eu0, eu1) = s.Editor;
+            float gx = eu0 + (eu1 - eu0) * 0.5f;
+            s.Mouse(surf.Canvas, W, H, InKind.Move, gx, ea.Bottom - 14);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, gx, ea.Bottom - 14);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, gx, ea.Bottom - 14);
+            var ga = n0.Auto[Fx.Gain];
+            Line($"node panel: u0 {eu0:0} vs node {s.ScreenX(n0.Pos):0}..{s.ScreenX(n0.End):0}; click low in the middle of the gain curve: points {ga?.Count}, value there {Fx.Format(Fx.Gain, n0.AutoAt(Fx.Gain, 0.5))}, at the ends {Fx.Format(Fx.Gain, n0.AutoAt(Fx.Gain, 0))}");
+            s.Press(Key.Escape);
             Line($"3 x undo: zones {p.Zones.Count}");
             s.Mouse(surf.Canvas, W, H, InKind.Move, 900, 880);
         }
@@ -750,6 +788,9 @@ static class Tests
         s.TogglePlay(); Run(s, surf, 0.5);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png, data.ToArray());
         s.TogglePlay();
+        c.Auto[Fx.Gain] = new List<ZPt> { new(0, 0), new(0.35, -0.5), new(0.7, 0.4), new(1, 0) }; Bez.Smooth(c.Auto[Fx.Gain]);
+        c.Auto[Fx.LowPass] = new List<ZPt> { new(0, 1), new(0.6, 0.45), new(1, 0.9) }; Bez.Smooth(c.Auto[Fx.LowPass]);
+        p.Touch(); s.Player.Reload(p);
         s.OpenControls(c); Run(s, surf, 0.8);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".controls.png", data.ToArray());
         s.OpenControls(zn); Run(s, surf, 0.8);
