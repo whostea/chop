@@ -134,6 +134,9 @@ sealed class Slider : Control
         }
     }
 
+    /// <summary>Set the value without raising Changed (used when syncing the UI to the model).</summary>
+    public void Set(double v) { cur = Math.Clamp(Math.Round(v / Step) * Step, Min, Max); Invalidate(); }
+
     public Slider()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);

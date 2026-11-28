@@ -171,11 +171,10 @@ sealed class Clip
     }
 }
 
-/// <summary>Reads a frame range of a clip, optionally looping. Position is the source frame being read.</summary>
+/// <summary>Reads a frame range of a clip. Position is the source frame being read.</summary>
 sealed class ArraySource : ISampleProvider
 {
     readonly Clip c; readonly long start, end; long pos;
-    public bool Loop;
     public WaveFormat WaveFormat { get; }
     public long Position => Interlocked.Read(ref pos);
     long stamp;
@@ -196,7 +195,6 @@ sealed class ArraySource : ISampleProvider
             long p = pos, avail = end - p;
             if (avail <= 0)
             {
-                if (Loop && end > start) { Interlocked.Exchange(ref pos, start); continue; }
                 break;
             }
             int n = (int)Math.Min(avail, frames - done);
@@ -255,195 +253,31 @@ sealed class StretchProvider : ISampleProvider
     }
 }
 
-/// <summary>Processing settings. Record equality is used as a render cache key.</summary>
-readonly record struct Fx(double Speed, bool KeepPitch, int Semis, bool Fade, bool Norm)
-{
-    public ISampleProvider Build(ISampleProvider src)
-    {
-        bool unity = Math.Abs(Speed - 1) < 1e-4;
-        if (Semis != 0 || (KeepPitch && !unity)) return new StretchProvider(src, Speed, KeepPitch, Semis);
-        if (unity) return src;
-        // Nightcore: play the same samples faster, resample back to the original rate.
-        int rate = src.WaveFormat.SampleRate;
-        return new WdlResamplingSampleProvider(new RateOverride(src, (int)Math.Round(rate * Speed)), rate);
-    }
-
-    /// <summary>Streaming render of [s, e) with speed applied. Output length = (e - s) / Speed.</summary>
-    public ISampleProvider Open(Clip c, long s, long e, CancellationToken ct)
-    {
-        long expect = Math.Max(1, (long)Math.Round((e - s) / Speed));
-        float gain = 1;
-        if (Norm)
-        {
-            // First pass only measures the peak; nothing is kept in memory.
-            var probe = Build(new ArraySource(c, s, e, s));
-            var buf = new float[1 << 15]; float peak = 0; int got;
-            while ((got = probe.Read(buf, 0, buf.Length)) > 0)
-            {
-                ct.ThrowIfCancellationRequested();
-                for (int i = 0; i < got; i++) { float a = Math.Abs(buf[i]); if (a > peak) peak = a; }
-            }
-            if (peak > 1e-6f) gain = 0.966f / peak;
-        }
-        int fade = Fade ? (int)Math.Min(c.Rate * 0.005, expect / 2) : 0;
-        return new CutProvider(Build(new ArraySource(c, s, e, s)), expect, gain, fade, ct);
-    }
-
-    public void RenderToFile(Clip c, long s, long e, string path, CancellationToken ct)
-    {
-        try { Writer.Save(path, Open(c, s, e, ct)); }
-        catch { try { File.Delete(path); } catch { } throw; }
-    }
-}
-
-/// <summary>Final stage of an export: exact length (pad/trim), gain and edge fades.</summary>
-sealed class CutProvider : ISampleProvider
-{
-    readonly ISampleProvider src; readonly long expect; readonly float gain; readonly int fade, ch;
-    readonly CancellationToken ct; long done;
-    public WaveFormat WaveFormat => src.WaveFormat;
-
-    public CutProvider(ISampleProvider s, long expect, float gain, int fade, CancellationToken ct)
-    { src = s; this.expect = expect; this.gain = gain; this.fade = fade; this.ct = ct; ch = s.WaveFormat.Channels; }
-
-    public int Read(float[] buffer, int offset, int count)
-    {
-        ct.ThrowIfCancellationRequested();
-        int frames = (int)Math.Min(count / ch, expect - done);
-        if (frames <= 0) return 0;
-        int n = frames * ch, got = 0;
-        while (got < n) { int r = src.Read(buffer, offset + got, n - got); if (r <= 0) break; got += r; }
-        Array.Clear(buffer, offset + got, n - got);
-        for (int f = 0; f < frames; f++)
-        {
-            long idx = done + f;
-            float g = gain;
-            if (idx < fade) g *= (float)idx / fade;
-            else if (expect - 1 - idx < fade) g *= (float)(expect - 1 - idx) / fade;
-            if (g != 1f) for (int k = 0; k < ch; k++) buffer[offset + f * ch + k] *= g;
-        }
-        done += frames;
-        return n;
-    }
-}
-
 static class Writer
 {
+    /// <summary>Writes a stream as WAV (16/24-bit) or MP3 depending on the extension; quality comes from settings.</summary>
     public static void Save(string path, ISampleProvider p)
     {
         if (path.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase))
         {
             MediaFoundationApi.Startup();
-            MediaFoundationEncoder.EncodeToMp3(new SampleToWaveProvider16(p), path, 320000);
+            MediaFoundationEncoder.EncodeToMp3(new SampleToWaveProvider16(p), path, Cfg.I.Mp3Kbps * 1000);
             return;
         }
         var wf = p.WaveFormat;
-        using var w = new WaveFileWriter(path, new WaveFormat(wf.SampleRate, 24, wf.Channels));
-        var f = new float[1 << 15]; var buf = new byte[f.Length * 3]; int n;
+        int bytes = Cfg.I.WavBits == 16 ? 2 : 3;
+        double scale = bytes == 2 ? 32767.0 : 8388607.0;
+        using var w = new WaveFileWriter(path, new WaveFormat(wf.SampleRate, bytes * 8, wf.Channels));
+        var f = new float[1 << 15]; var buf = new byte[f.Length * bytes]; int n;
         while ((n = p.Read(f, 0, f.Length)) > 0)
         {
             for (int k = 0; k < n; k++)
             {
-                int v = (int)Math.Round(Math.Clamp(f[k], -1f, 1f) * 8388607.0);
-                buf[k * 3] = (byte)v; buf[k * 3 + 1] = (byte)(v >> 8); buf[k * 3 + 2] = (byte)(v >> 16);
+                int v = (int)Math.Round(Math.Clamp(f[k], -1f, 1f) * scale);
+                buf[k * bytes] = (byte)v; buf[k * bytes + 1] = (byte)(v >> 8);
+                if (bytes == 3) buf[k * 3 + 2] = (byte)(v >> 16);
             }
-            w.Write(buf, 0, n * 3);
+            w.Write(buf, 0, n * bytes);
         }
     }
-}
-
-/// <summary>Timing probe on the audio thread: how long each Read takes and the gaps between them.</summary>
-sealed class Probe : ISampleProvider
-{
-    readonly ISampleProvider src;
-    long last; public double MaxGapMs, MaxReadMs, SumReadMs; public int Reads;
-    public readonly List<double> Gaps = new();
-    public WaveFormat WaveFormat => src.WaveFormat;
-    public Probe(ISampleProvider s) { src = s; }
-    public int Read(float[] buffer, int offset, int count)
-    {
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (last != 0) { double g = (t0 - last) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; Gaps.Add(g); if (g > MaxGapMs) MaxGapMs = g; }
-        last = t0;
-        int n = src.Read(buffer, offset, count);
-        double r = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        if (r > MaxReadMs) MaxReadMs = r; SumReadMs += r; Reads++;
-        return n;
-    }
-}
-
-/// <summary>Live preview through the same chain that export uses.</summary>
-sealed class Player : IDisposable
-{
-    IWavePlayer wo; ArraySource src; double speed, latency; long start, end, lastPos;
-    public event Action Stopped;
-    public Probe Probe; public bool Mute; public string Backend, LastError;
-    public bool Playing => wo != null;
-
-    public void Play(Clip c, long from, long start, long end, bool loop, Fx fx)
-    {
-        Stop();
-        this.start = start; this.end = end; speed = fx.Speed; lastPos = 0;
-        src = new ArraySource(c, start, end, from) { Loop = loop };
-        ISampleProvider chain = fx.Build(src);
-        if (Mute) chain = new VolumeSampleProvider(chain) { Volume = 0 };
-        Probe = new Probe(chain);
-        // WASAPI is event driven by the audio engine itself; waveOut relied on timer wake-ups and
-        // regularly refilled its buffers too late, which was audible as stutter.
-        try
-        {
-            if (Environment.GetEnvironmentVariable("CHOP_WAVEOUT") == "1") throw new Exception("forced");
-            wo = new WasapiOut(NAudio.CoreAudioApi.AudioClientShareMode.Shared, true, 60);
-            wo.Init(Probe);
-            latency = 0.085; Backend = "wasapi";
-        }
-        catch
-        {
-            try { wo?.Dispose(); } catch { }
-            wo = new WaveOutEvent { DesiredLatency = 240, NumberOfBuffers = 4 };
-            wo.Init(Probe);
-            latency = 0.24; Backend = "waveout";
-        }
-        wo.PlaybackStopped += OnStopped;
-        wo.Play();
-    }
-
-    void OnStopped(object sender, StoppedEventArgs e)
-    {
-        if (sender != wo) return;
-        LastError = e.Exception?.ToString();
-        wo.Dispose(); wo = null;
-        Stopped?.Invoke();
-    }
-
-    public void Stop()
-    {
-        if (wo == null) return;
-        var w = wo; wo = null;
-        w.PlaybackStopped -= OnStopped;
-        w.Stop(); w.Dispose();
-    }
-
-    /// <summary>
-    /// Source frame currently audible. The read position only moves once per audio buffer, so it is
-    /// extrapolated with a clock in between to keep the playhead moving smoothly.
-    /// </summary>
-    public long Pos
-    {
-        get
-        {
-            if (src == null) return 0;
-            double fps = src.WaveFormat.SampleRate * speed;
-            long rp = src.Position;
-            double since = Math.Min(0.25, (System.Diagnostics.Stopwatch.GetTimestamp() - src.ReadStamp) / (double)System.Diagnostics.Stopwatch.Frequency);
-            long p = Math.Min(rp, (long)(rp + (since - latency) * fps));
-            if (p < start) p = src.Loop && end - start > latency * fps ? Math.Max(start, end - (start - p)) : start;
-            // Stretchers pull input in bursts; swallow the small backward steps that causes.
-            if (p < lastPos && lastPos - p < 0.15 * fps) p = lastPos;
-            lastPos = p;
-            return p;
-        }
-    }
-
-    public void Dispose() => Stop();
 }
