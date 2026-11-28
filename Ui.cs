@@ -9,6 +9,9 @@ static class Th
     public static readonly SKColor Text = new(222, 226, 234), Dim = new(124, 132, 148), Accent = new(255, 92, 147);
     public static readonly SKColor StartCol = new(94, 230, 160), EndCol = new(255, 176, 84), NodeBg = new(26, 29, 36);
 
+    /// <summary>Colours for notes and comment frames.</summary>
+    public static readonly SKColor[] Hues = { new(255, 206, 92), new(92, 200, 255), new(120, 230, 150), new(178, 140, 255), new(255, 120, 170), new(255, 150, 90) };
+
     public static SKColor Mix(SKColor a, SKColor b, float t)
     {
         t = Math.Clamp(t, 0, 1);

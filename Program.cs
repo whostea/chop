@@ -68,7 +68,7 @@ sealed class MainWindow : Window
     public MainWindow()
     {
         Title = "Chop";
-        Width = 1360; Height = 800; MinWidth = 1140; MinHeight = 460;
+        Width = 1360; Height = 800; MinWidth = 1000; MinHeight = 740;
         Background = new SolidColorBrush(Color.FromRgb(11, 12, 15));
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         try { using var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"); if (s != null) Icon = new WindowIcon(s); } catch { }
@@ -113,7 +113,7 @@ sealed class Surface : Control, IHost
     {
         Focus();
         if (Program.StartFiles.Length > 0)
-            Stage.Push(new In { Kind = InKind.Drop, X = 200, Y = 200, Files = Program.StartFiles });
+            Stage.Push(new In { Kind = InKind.Drop, X = 520, Y = 240, Files = Program.StartFiles });
         if (Cfg.I.CheckUpdates) lock (Stage.Sync) Stage.CheckUpdate(false);
         Frame();
     }
@@ -224,6 +224,14 @@ sealed class Surface : Control, IHost
     {
         var m = e.KeyModifiers;
         Stage.Push(new In { Kind = InKind.Key, Key = e.Key, Ctrl = m.HasFlag(KeyModifiers.Control) || m.HasFlag(KeyModifiers.Meta), Shift = m.HasFlag(KeyModifiers.Shift), Alt = m.HasFlag(KeyModifiers.Alt) });
+        // A handled key press produces no text input, so while a name is being typed the keys are let through
+        // (and a shortcut such as M does not leak its own letter into the box it has just opened).
+        e.Handled = !Stage.Editing || e.Key == Key.Tab;
+    }
+
+    protected override void OnTextInput(TextInputEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(e.Text)) Stage.Push(new In { Kind = InKind.Text, Text = e.Text });
         e.Handled = true;
     }
 
@@ -231,10 +239,12 @@ sealed class Surface : Control, IHost
 
     static void Ui(Action a) => Dispatcher.UIThread.Post(a);
 
-    static readonly Cursor[] Cursors = { new(StandardCursorType.Arrow), new(StandardCursorType.SizeWestEast), new(StandardCursorType.Hand), new(StandardCursorType.SizeAll) };
+    static readonly Cursor[] Cursors = { new(StandardCursorType.Arrow), new(StandardCursorType.SizeWestEast), new(StandardCursorType.Hand), new(StandardCursorType.SizeAll), new(StandardCursorType.Ibeam), new(StandardCursorType.BottomRightCorner) };
     public void SetCursor(int kind) => Ui(() => Cursor = Cursors[kind]);
 
     public void Title(string s) => Ui(() => window.Title = s);
+
+    public void ToggleFullscreen() => Ui(() => window.WindowState = window.WindowState == WindowState.FullScreen ? WindowState.Normal : WindowState.FullScreen);
 
     public void Open(string pathOrUrl) => Ui(() => { try { Process.Start(new ProcessStartInfo(pathOrUrl) { UseShellExecute = true }); } catch { } });
 
@@ -303,9 +313,10 @@ static class Tests
         public void SaveAs(string suggested, Action<string> done) { }
         public void Open(string pathOrUrl) { }
         public void SetCursor(int kind) { }
+        public void ToggleFullscreen() { }
     }
 
-    const int W = 1360, H = 800;
+    const int W = 1600, H = 900;
 
     static void Run(Stage s, SKSurface surf, double sec)
     {
@@ -366,6 +377,15 @@ static class Tests
         Line("keep pitch 1.25: " + Dur(s.ExportFile()) + " · " + s.Stats);
         s.TestApply(n => { n.SetRate(1); n.KeepPitch = false; }, true);
 
+        // Speed curve: a ramp from 1x to 1.2x over the original length. The node must end where the
+        // integral of the speed has covered the whole source, and both engines must render that length.
+        s.TestApply(n => { n.Curve.Add(new CurvePt(0, 1)); n.Curve.Add(new CurvePt(n.Len, 1.2)); n.FitLen(); }, true);
+        Line($"curve 1x -> 1.2x: node {p.Nodes[0].Len:0.000} s (expect {full * (Math.Sqrt(1.4) - 1) / 0.2:0.000}); " + Dur(s.ExportFile()) + " · " + s.Stats);
+        s.TestApply(n => n.KeepPitch = true, true);
+        Line("curve, keep pitch: " + Dur(s.ExportFile()) + " · " + s.Stats);
+        s.TestApply(n => { n.Curve.Clear(); n.KeepPitch = false; n.FitLen(); }, true);
+        Line($"curve removed: node {p.Nodes[0].Len:0.000} s");
+
         double t0 = p.Nodes[0].Pos;
         s.Press(Key.Escape); p.Cursor = t0 + 10; s.Press(Key.S); s.Frame(surf.Canvas, W, H);
         Line($"split at +10 s: nodes {p.Nodes.Count}");
@@ -376,6 +396,50 @@ static class Tests
         Line($"undo: nodes {p.Nodes.Count}, length {p.End - t0:0.000}");
         s.Press(Key.Y, true); s.Frame(surf.Canvas, W, H);
         Line($"redo: nodes {p.Nodes.Count}, length {p.End - t0:0.000}");
+
+        // Mouse edits: an edge must land exactly under the pointer, and the card must not scale while it is held.
+        {
+            s.Press(Key.Escape);
+            Run(s, surf, 1.2); // let the camera settle
+            var n0 = p.Nodes[0];
+            double pps = s.Pps, len0 = n0.Len, pos0 = n0.Pos;
+            float ym = s.ScreenY(n0.Y + Node.H * 0.6), xe = s.ScreenX(n0.End);
+            s.Mouse(surf.Canvas, W, H, InKind.Move, xe - 2, ym);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, xe - 2, ym);
+            float scale = 1, lift = 0;
+            for (int i = 1; i <= 10; i++) { s.Mouse(surf.Canvas, W, H, InKind.Move, xe - 2 - i * 12, ym); Thread.Sleep(8); scale = Math.Max(scale, n0.Pop.X); lift = Math.Max(lift, n0.Lift.X); }
+            float edge = s.ScreenX(n0.End);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, xe - 122, ym);
+            Line($"trim right by 120 px: length changed by {(len0 - n0.Len) * pps:0.00} px, edge {edge - (xe - 122):0.00} px from the pointer (expect 2.00), card scale {scale:0.000}, lift {lift:0.000}");
+            float xs = s.ScreenX(n0.Pos);
+            s.Mouse(surf.Canvas, W, H, InKind.Move, xs + 2, ym);
+            s.Mouse(surf.Canvas, W, H, InKind.Down, xs + 2, ym);
+            for (int i = 1; i <= 10; i++) s.Mouse(surf.Canvas, W, H, InKind.Move, xs + 2 + i * 6, ym);
+            s.Mouse(surf.Canvas, W, H, InKind.Up, xs + 62, ym);
+            Line($"trim left by 60 px: start moved {(n0.Pos - pos0) * pps:0.00} px, source offset {n0.SrcStart * pps:0.00} px");
+            int before = p.Nodes.Count;
+            float xc = s.ScreenX(n0.Pos + n0.Len * 0.37);
+            double tc = n0.Pos + n0.Len * 0.37;
+            s.Mouse(surf.Canvas, W, H, InKind.Move, xc, ym);
+            s.Press(Key.S); s.Frame(surf.Canvas, W, H);
+            Line($"S under the mouse: nodes {before} -> {p.Nodes.Count}, cut {(n0.End - tc) * pps:0.00} px from the pointer");
+            s.Press(Key.Z, true); s.Press(Key.Z, true); s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H);
+            Line($"3 x undo: nodes {p.Nodes.Count}, first node {p.Nodes[0].Len:0.000} s");
+            s.Mouse(surf.Canvas, W, H, InKind.Move, 900, 880);
+        }
+
+        // Names, notes, comments.
+        foreach (var n in p.Nodes) n.Selected = n == p.Nodes[0];
+        s.Press(Key.F2); s.Type("intro"); s.Press(Key.Enter);
+        Line($"rename: '{p.Nodes[0].Name}'");
+        p.Cursor = t0 + 3; s.Press(Key.M); s.Type("drop here"); s.Press(Key.Enter);
+        Line($"note: {p.Marks.Count} at +{p.Marks[0].T - t0:0.00} s '{p.Marks[0].Text}'");
+        foreach (var n in p.Nodes) n.Selected = n == p.Nodes[0];
+        s.Press(Key.C); s.Type("verse"); s.Press(Key.Enter);
+        Line($"comment: {p.Comments.Count} '{p.Comments[0].Text}' spans {p.Comments[0].T1 - p.Comments[0].T0:0.00} s around a {p.Nodes[0].Len:0.00} s node");
+        s.Press(Key.Z, true); s.Frame(surf.Canvas, W, H);
+        Line($"undo of the rename: comment '{p.Comments[0].Text}'");
+        Line(Clicks(outDir));
 
         // A column: a second file under the first one, both play together.
         s.DropFiles(new[] { files[^1] }, 300, 460, false);
@@ -412,6 +476,50 @@ static class Tests
         return 0;
     }
 
+    /// <summary>
+    /// Live mixer on a sine: edits that change nothing audible must keep the running voice, and an edit
+    /// that does move the sound must cross-fade instead of jumping.
+    /// </summary>
+    static string Clicks(string outDir)
+    {
+        string path = Path.Combine(outDir, "sine.wav");
+        using (var w = new NAudio.Wave.WaveFileWriter(path, NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 1)))
+        {
+            var d = new float[48000 * 3];
+            for (int i = 0; i < d.Length; i++) d[i] = 0.5f * MathF.Sin(i * 2 * MathF.PI * 440 / 48000);
+            w.WriteSamples(d, 0, d.Length);
+        }
+        var c = Clip.Create(path); c.LoadTask.Wait();
+        var pr = new Project { Rate = 48000 };
+        var n = new Node { Clip = c, Pos = 0, Len = c.Seconds, Whole = true };
+        pr.Nodes.Add(n);
+        var mix = new Mixer(48000);
+        mix.Load(pr); mix.SetRange(10, -1, -1); mix.Seek(0);
+        var buf = new float[2048]; float prev = 0; bool have = false;
+        float Pull(int blocks)
+        {
+            float worst = 0;
+            for (int b = 0; b < blocks; b++)
+            {
+                mix.Read(buf, 0, buf.Length);
+                for (int i = 0; i < buf.Length; i += 2) { if (have) worst = Math.Max(worst, Math.Abs(buf[i] - prev)); prev = buf[i]; have = true; }
+            }
+            return worst;
+        }
+        Pull(2); float natural = Pull(18);
+        int b0 = mix.Built;
+        n.GainDb = -3; n.Y += 36; n.Len -= 0.5; n.FadeOut = 0.2; mix.Load(pr);
+        float s1 = Pull(4);
+        n.Pos += 0.25; n.SrcStart += 0.25; n.Len -= 0.25; mix.Load(pr);
+        float s2 = Pull(4);
+        int b1 = mix.Built;
+        n.Pos -= 0.0137; mix.Load(pr);
+        float s3 = Pull(4);
+        int b2 = mix.Built;
+        n.Mute = true; float s4 = Pull(4);
+        return $"live edits on a 440 Hz sine (biggest step between samples; the sine itself has {natural:0.0000}): gain/trim right/fade {s1:0.0000}, trim left {s2:0.0000}, voices rebuilt {b1 - b0}; move {s3:0.0000}, voices rebuilt {b2 - b1}; mute {s4:0.0000}";
+    }
+
     public static int Shot(string png, string[] files)
     {
         Cfg.ReadOnly = true;
@@ -429,8 +537,16 @@ static class Tests
         s.DropFiles(new[] { files[^1] }, 260, 360, false);
         WaitLoaded(s, surf);
         var c = p.Nodes[^1];
-        c.Pos = t0 + 8; c.Y = p.Nodes[0].Y + 144; c.SetRate(1.25); c.GainDb = -6;
-        if (files.Length > 2) { s.DropFiles(new[] { files[1] }, 260, 500, false); WaitLoaded(s, surf); p.Nodes[^1].Pos = t0 + 30; p.Nodes[^1].Y = p.Nodes[0].Y + 288; }
+        c.Pos = t0 + 8; c.Y = p.Nodes[0].Y + 144; c.GainDb = -6;
+        // A tempo ramp: flat for the first half, then up to 1.2x.
+        c.Curve.Add(new CurvePt(0, 1)); c.Curve.Add(new CurvePt(c.Len * 0.45, 1)); c.Curve.Add(new CurvePt(c.Len, 1.2)); c.FitLen();
+        c.Curve[^1] = new CurvePt(c.Len, 1.2); c.FitLen();
+        if (files.Length > 2) { s.DropFiles(new[] { files[1] }, 260, 500, false); WaitLoaded(s, surf); p.Nodes[^1].Pos = t0 + 30; p.Nodes[^1].Y = p.Nodes[0].Y + 288; p.Nodes[^1].Mute = true; }
+        p.Nodes[0].Label = "intro";
+        p.Marks.Add(new Mark { T = t0 + 12, Text = "drop", Hue = 0 });
+        p.Marks.Add(new Mark { T = t0 + 34, Text = "bridge", Hue = 1 });
+        p.Marks.Add(new Mark { T = t0 + 44, Hue = 4 });
+        p.Comments.Add(new Comment { T0 = t0 - 1, T1 = t0 + 27, Y0 = p.Nodes[0].Y - 40, Y1 = p.Nodes[0].Y + Node.H + 14, Text = "verse A", Hue = 2 });
         s.Press(Key.Escape);
         p.Start = t0 + 4; p.EndMark = t0 + 52; p.Cursor = t0 + 17; p.Touch();
         s.Press(Key.F);
@@ -439,6 +555,16 @@ static class Tests
         s.TogglePlay(); Run(s, surf, 0.5);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png, data.ToArray());
         s.TogglePlay();
+        s.SetCurveMode(true); Run(s, surf, 0.6);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".curve.png", data.ToArray());
+        s.SetCurveMode(false);
+        foreach (var n in p.Nodes) n.Selected = n == p.Nodes[0];
+        s.Press(Key.F2); s.Type("intro (renamed)"); Run(s, surf, 0.5);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".rename.png", data.ToArray());
+        s.Press(Key.Escape);
+        s.Press(Key.F1); Run(s, surf, 0.8);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".help.png", data.ToArray());
+        s.Press(Key.F1);
         s.OpenSettings(); Run(s, surf, 0.8);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".settings.png", data.ToArray());
         return 0;

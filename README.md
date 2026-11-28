@@ -10,7 +10,10 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 - **Start and end markers.** The playhead runs from `START` to `END`; that stretch is also what gets exported. Drag the flags on the ruler, or press `[` and `]` at the playhead.
 - **Lengths before decoding.** The duration is read from the file header in well under a millisecond (WAV, AIFF, FLAC, MP3, Ogg Vorbis/Opus, MP4/M4A), so a dragged file already shows its real size while it is still in the air. Decoding then streams in behind it and the node is playable right away.
 - **Fast mixer.** Playback and export share one engine; an export of a few minutes takes tens of milliseconds (hundreds of times faster than realtime), voices render in parallel, and the current range is pre-rendered in the background so dragging it out is instant.
-- **Per-node speed 0.5× – 2×.** `keep pitch` off is classic nightcore (pitch follows speed); on keeps the pitch (time-stretch). Plus pitch shift ±12 semitones, gain, mute, fades, trim, split, duplicate. Full undo/redo.
+- **Per-node speed 0.5× – 2×.** `keep pitch` off is classic nightcore (pitch follows speed); on keeps the pitch (time-stretch). Plus pitch shift ±12 semitones, gain, mute, fades, trim, split, duplicate, rename. Full undo/redo.
+- **Speed curve.** Press `V` and drag inside a node to bend its speed over time: ramp a 100 bpm track up to 120 so it meets the next one. The node stretches as you drag and the waveform shows exactly what will play.
+- **Notes and comments.** `M` pins a note to the timeline at the playhead, `C` wraps the selection in a titled frame that moves everything inside it.
+- **Edits never click.** Changing gain, fades or a trim while playing keeps the running voices; anything that really moves the sound is cross-faded over a few milliseconds.
 - **Two volumes.** `master` is part of the mix and of the export; `app` only changes what you hear.
 - **Springs everywhere.** Camera, cards, sliders, panels and the playhead ease with damped springs instead of snapping.
 - **WAV (16 / 24-bit, 32-bit float) or MP3** output. MP3 export currently needs Windows.
@@ -28,14 +31,20 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Trim / fade | drag a node's edge / the dots in its top corners |
 | Select | click, `Ctrl`/`Shift`+click, or drag a box on empty space |
 | Playhead | click empty space or the ruler; drag on the ruler to scrub |
-| Start / end | drag the `START` / `END` flags, or `[` / `]` (also `I` / `O`) at the playhead. Double-click a flag to reset it, double-click a node to put the markers around it |
+| Start / end | drag the `START` / `END` flags, or `[` / `]` (also `I` / `O`) at the playhead. Double-click a flag to reset it, double-click a node's body to put the markers around it |
 | Play / stop, loop | `Space`, `L` |
-| Split at the playhead | `S` |
-| Delete, duplicate, mute | `Del`, `Ctrl+D`, `M` |
+| Cut a node | `S` cuts the node under the mouse where the mouse is (no node under it: at the playhead) |
+| Delete, duplicate | `Del`, `Ctrl+D` |
+| Mute | the `M` chip on the node, or `Ctrl+M` |
+| Rename | `F2`, or double-click a node's name |
+| Note on the timeline | `M` at the playhead, then type. Drag the flag to move it, double-click to rename, `Del` removes it |
+| Comment frame | `C` around the selection (or at the mouse). Drag the title to move it with its nodes, the corner to resize |
+| Speed curve | `V`, then drag inside a node. Double-click or right-click a point to remove it, `flatten` clears the curve |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
-| Speed, pitch, gain | the bar that appears when nodes are selected |
+| Speed, pitch, gain | the side panel, for whatever is selected |
 | Drag the result out | drag the `DRAG OUT` button; a plain click or `Ctrl+C` copies it as a file |
 | Save as, open export folder | `Ctrl+S`, `Ctrl+E` |
+| Hide the side panel, full screen | `Tab`, `F11` |
 | Reset a slider | double-click or right-click it |
 | All shortcuts | `F1` |
 
@@ -61,7 +70,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 produces `dist\Chop.exe` and `dist\ChopSetup.exe`. The version lives in `Directory.Build.props`; a release is a GitHub release tagged `vX.Y.Z` with both files attached (the updater looks for the asset named `Chop.exe`).
 
-Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image).
+Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing with a simulated mouse, speed curves, click-free live edits, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image).
 
 ## Credits
 
