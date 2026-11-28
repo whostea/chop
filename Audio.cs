@@ -386,7 +386,11 @@ sealed class Clip
             if (!Satisfied(wanted)) { queuedPrio = 0; Jobs.Enqueue(this, 0); }
         }
         Interlocked.Increment(ref Epoch);
+        Changed?.Invoke();
     }
+
+    /// <summary>A clip finished a decode pass (any thread): the UI wakes up instead of redrawing all the time.</summary>
+    public static Action Changed;
 
     delegate int ReadFn(float[] buf, int offset, int count);
 
@@ -415,6 +419,7 @@ sealed class Clip
                 st = PcmStore.CreateCache(pcmPath, ch, LossyExt() ? SampleFmt.I16 : SampleFmt.F32, cap);
                 Store = st;
                 Interlocked.Increment(ref Epoch);
+                Changed?.Invoke();
             }
             var peaks = new PeakBuilder(this);
             int got = first;

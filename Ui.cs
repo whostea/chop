@@ -88,14 +88,42 @@ sealed class Ui
         p.Style = SKPaintStyle.Fill;
     }
 
-    /// <summary>Soft drop shadow / glow behind a rounded rect.</summary>
+    /// <summary>
+    /// Soft drop shadow / glow behind a rounded rect. A real blur per call costs a blur of the whole area every frame,
+    /// which hundreds of nodes can't afford, so each (blur, radius) pair is blurred once into a small white nine-patch
+    /// and stretched over the rect, tinted by a colour filter.
+    /// </summary>
     public void Glow(SKRect r, float rad, float blur, float dy, SKColor c)
     {
-        using var mf = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, blur * 0.5f);
-        p.Style = SKPaintStyle.Fill; p.Color = c; p.Shader = null; p.MaskFilter = mf;
+        if (c.Alpha == 0 || r.Width <= 0 || r.Height <= 0) return;
+        int b = Math.Max(1, (int)MathF.Round(blur));
+        float rq = MathF.Round(Math.Max(0, rad) * 2) / 2;
+        var (img, pad, corner) = GlowImage(b, rq);
         r.Offset(0, dy);
-        C.DrawRoundRect(r, rad, rad, p);
-        p.MaskFilter = null;
+        var dst = new SKRect(r.Left - pad, r.Top - pad, r.Right + pad, r.Bottom + pad);
+        // An alpha-only image is drawn as a mask in the paint's colour: no colour filter needed.
+        p.Style = SKPaintStyle.Fill; p.Color = c; p.Shader = null; p.MaskFilter = null;
+        int k = pad + corner;
+        C.DrawImageNinePatch(img, new SKRectI(k, k, k + 1, k + 1), dst, p);
+    }
+
+    static readonly Dictionary<(int, float), (SKImage, int, int)> glows = new();
+
+    static (SKImage img, int pad, int corner) GlowImage(int blur, float rad)
+    {
+        if (glows.TryGetValue((blur, rad), out var g)) return g;
+        float sigma = blur * 0.5f;
+        int pad = (int)MathF.Ceiling(sigma * 3) + 1, corner = (int)MathF.Ceiling(rad);
+        int size = 2 * (pad + corner) + 1;
+        using var surf = SKSurface.Create(new SKImageInfo(size, size, SKColorType.Alpha8, SKAlphaType.Premul));
+        surf.Canvas.Clear(SKColors.Transparent);
+        using (var mf = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, sigma))
+        using (var bp = new SKPaint { IsAntialias = true, Color = SKColors.White, MaskFilter = mf })
+            surf.Canvas.DrawRoundRect(new SKRect(pad, pad, size - pad, size - pad), rad, rad, bp);
+        g = (surf.Snapshot(), pad, corner);
+        if (glows.Count > 512) glows.Clear();
+        glows[(blur, rad)] = g;
+        return g;
     }
 
     public float Measure(string s, float size, bool bold = false)
@@ -119,11 +147,24 @@ sealed class Ui
     /// <summary>Shortens text with an ellipsis so it fits maxW.</summary>
     public string Fit(string s, float maxW, float size, bool bold = false)
     {
-        if (Measure(s, size, bold) <= maxW) return s;
-        int n = s.Length;
-        while (n > 1 && Measure(s[..n] + "…", size, bold) > maxW) n--;
-        return n <= 1 ? "" : s[..n] + "…";
+        if (string.IsNullOrEmpty(s)) return s;
+        // Names don't change between frames: remember the answer per width (rounded), binary search otherwise.
+        var key = (s, (int)maxW, size, bold);
+        if (fits.TryGetValue(key, out var hit)) return hit;
+        string res;
+        if (Measure(s, size, bold) <= maxW) res = s;
+        else
+        {
+            int lo = 0, hi = s.Length - 1;
+            while (lo < hi) { int m = (lo + hi + 1) / 2; if (Measure(s[..m] + "…", size, bold) <= maxW) lo = m; else hi = m - 1; }
+            res = lo <= 1 ? "" : s[..lo] + "…";
+        }
+        if (fits.Count > 8192) fits.Clear();
+        fits[key] = res;
+        return res;
     }
+
+    readonly Dictionary<(string, int, float, bool), string> fits = new();
 
     /// <summary>Floating panel: shadow, translucent body, hairline highlight.</summary>
     public void Card(SKRect r, float rad, float alpha = 1)

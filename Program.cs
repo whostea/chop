@@ -34,6 +34,7 @@ static class Program
             //   --updatetest report.txt     checks GitHub for a newer release and swaps this exe for it
             if (args.Length >= 3 && args[0] == "--selftest") return Tests.SelfTest(args[1], args[2..]);
             if (args.Length >= 3 && args[0] == "--shot") return Tests.Shot(args[1], args[2..]);
+            if (args.Length >= 3 && args[0] == "--uibench") return Tests.UiBench(args[1], args[2]);
             if (args.Length >= 3 && args[0] == "--stress") return Tests.Stress(args[1], args[2]);
             if (args.Length >= 3 && args[0] == "--fftbench") return Tests.FftBench(args[1], args[2..]);
             if (args.Length >= 2 && args[0] == "--updatetest") return Tests.UpdateTest(args[1]);
@@ -782,6 +783,53 @@ static class Tests
         s.TogglePlay();
         long cache = Directory.Exists(AudioCache.Dir) ? new DirectoryInfo(AudioCache.Dir).GetFiles().Sum(f => f.Length) : 0;
         sb.AppendLine($"cache on disk: {cache >> 20} MB in {AudioCache.Dir}");
+        File.WriteAllText(report, sb.ToString());
+        return 0;
+    }
+
+    /// <summary>Frame cost with hundreds of nodes on screen: a column drop at 2560x1440, at several zoom levels.</summary>
+    public static int UiBench(string report, string folder)
+    {
+        Cfg.ReadOnly = true;
+        const int BW = 2560, BH = 1440;
+        var sb = new StringBuilder();
+        var exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac" };
+        var files = Directory.GetFiles(folder).Where(f => exts.Contains(Path.GetExtension(f))).ToArray();
+        using var surf = SKSurface.Create(new SKImageInfo(BW, BH));
+        var s = new Stage { Host = new NoHost(), TestMode = true };
+        s.Player.Prefer = "none";
+        s.Frame(surf.Canvas, BW, BH, null, surf);
+        s.DropFiles(files, 300, 300, true);
+        sb.AppendLine($"{files.Length} files -> {s.P.Nodes.Count} nodes");
+        s.Press(Key.F);
+        for (int i = 0; i < 90; i++) s.Frame(surf.Canvas, BW, BH, null, surf);
+        // Let the visible waveforms arrive so the frames measure drawing, not shimmer.
+        var wait = Stopwatch.StartNew();
+        while (!Jobs.Idle && wait.Elapsed.TotalSeconds < 60) { s.Frame(surf.Canvas, BW, BH, null, surf); Thread.Sleep(20); }
+        foreach (var (label, zoomSteps) in new[] { ("fit all", 0), ("zoomed in x8", 6), ("zoomed in x40", 12), ("zoomed in x200", 18), ("zoomed in x1000", 24) })
+        {
+            if (zoomSteps > 0)
+            {
+                for (int i = 0; i < 6; i++) s.Wheel(surf.Canvas, BW, BH, BW / 2f, BH / 2f, 1);
+                for (int i = 0; i < 60; i++) s.Frame(surf.Canvas, BW, BH, null, surf);
+                wait.Restart();
+                while (!Jobs.Idle && wait.Elapsed.TotalSeconds < 60) { s.Frame(surf.Canvas, BW, BH, null, surf); Thread.Sleep(20); }
+            }
+            Prof.Ms.Clear(); Prof.On = true;
+            var times = new List<double>();
+            for (int i = 0; i < 120; i++)
+            {
+                var f = Stopwatch.StartNew();
+                s.Frame(surf.Canvas, BW, BH, null, surf);
+                surf.Canvas.Flush();
+                times.Add(f.Elapsed.TotalMilliseconds);
+            }
+            Prof.On = false;
+            int vis = s.VisibleNodes;
+            sb.AppendLine($"{label}: {vis} of {s.P.Nodes.Count} nodes on screen (zoom {s.ZoomLevel:0.####}), frame median {Pct(times, 0.5):0.00} ms p95 {Pct(times, 0.95):0.00} · " + string.Join(", ", Prof.Ms.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value / times.Count:0.00}")));
+            using var img = surf.Snapshot(); using var data = img.Encode(SKEncodedImageFormat.Png, 80);
+            File.WriteAllBytes(report + "." + zoomSteps + ".png", data.ToArray());
+        }
         File.WriteAllText(report, sb.ToString());
         return 0;
     }

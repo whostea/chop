@@ -36,6 +36,22 @@ struct In
 /// controls above the dock. Input arrives as queued events and is consumed once per frame, so all state
 /// lives on one thread (the caller holds Sync around Push and Frame).
 /// </summary>
+/// <summary>Per-section frame timings (benchmarks only; off costs one branch per mark).</summary>
+static class Prof
+{
+    public static bool On;
+    public static readonly Dictionary<string, double> Ms = new();
+    static long t;
+    public static void Begin() { if (On) t = Stopwatch.GetTimestamp(); }
+    public static void Mark(string name)
+    {
+        if (!On) return;
+        long n = Stopwatch.GetTimestamp();
+        Ms[name] = Ms.GetValueOrDefault(name) + (n - t) * 1000.0 / Stopwatch.Frequency;
+        t = n;
+    }
+}
+
 sealed partial class Stage
 {
     public readonly object Sync = new();
@@ -135,29 +151,30 @@ sealed partial class Stage
             Anim.Busy = false;
             ui.C = c; ui.Dt = dt;
 
+            Prof.Begin();
             PumpInput();
             LayoutPanels();
-            UpdateFiles();
+            UpdateFiles(); Prof.Mark("files");
             UpdatePlayback();
             GraphInput();
-            UpdateCamera();
+            UpdateCamera(); Prof.Mark("input");
 
             c.Clear(Th.Bg);
-            DrawGrid();
-            DrawFft(gr);
+            DrawGrid(); Prof.Mark("grid");
+            DrawFft(gr); Prof.Mark("fft");
             DrawComments();
             DrawMedia();
-            DrawZones();
-            DrawNodes();
-            DrawOverlays();
-            DrawRuler();
-            DrawPanels();
+            DrawZones(); Prof.Mark("zones/media");
+            DrawNodes(); Prof.Mark("nodes");
+            DrawOverlays(); Prof.Mark("overlays");
+            DrawRuler(); Prof.Mark("ruler");
+            DrawPanels(); Prof.Mark("panels");
             ui.EndFrame();
             UpdateTitle();
             Editing = edit != null;
             if (edit != null) Anim.Busy = true; // the caret blinks
             frameSurf = null;
-            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || !Jobs.Idle || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None
+            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None
                 || P.Media.Any(m => m.Asset.Animated);
         }
     }
@@ -324,7 +341,9 @@ sealed partial class Stage
                 foreach (var n in P.Nodes)
                     if (n.End > P.Start && n.Pos < P.Start + 8) n.Clip.Need(Clip.Pcm | Clip.Peaks, 0);
         }
-        if (!Jobs.Idle) Anim.Busy = true;
+        // Decoding in the background doesn't keep the frames coming: a finished clip wakes the window (Clip.Changed),
+        // and only cards that are visibly loading animate (their shimmer sets Busy).
+        Clip.Changed ??= () => Host?.Frame();
 
         // Media: apply the real aspect ratio once known; pause decoders of media that left the canvas (undo, delete).
         foreach (var m in P.Media)
@@ -1538,6 +1557,7 @@ sealed partial class Stage
     public void Type(string s) => TypeText(s);
     public void OpenSettings() => settings = true;
     public void OpenControls(object target) => OpenCtx(target);
+    public int VisibleNodes { get { double tA = X2T(0), tB = X2T(W), yA = Y2W(RulerH), yB = Y2W(H); return P.Nodes.Count(n => n.End > tA && n.Pos < tB && n.Bottom > yA && n.Y < yB); } }
     public void OpenVolume(bool on) => volOpen = on;
     public object Ctx => ctx;
     /// <summary>The open panel's curve editor: its area and the screen x of u = 0 and u = 1.</summary>

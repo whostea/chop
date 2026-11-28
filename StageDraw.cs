@@ -159,7 +159,10 @@ sealed partial class Stage
             c.Scale(pop, pop, Math.Clamp(r.MidX, 0, W), r.Top);
             ui.Fill(r, rad, col.A(0.07f + 0.03f * sa));
             c.Save();
-            using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+            // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
+        // rect clip instead, their corners are a pixel or two.
+        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
+        else c.ClipRect(r);
             ui.Fill(new SKRect(r.Left, r.Top, r.Right, r.Top + th), 0, col.A(0.26f + 0.14f * sa));
             float ts = Math.Min(12.5f, th * 0.56f), tx = Math.Max(r.Left, 0) + 10;
             if (edit == cm) DrawEdit(tx, r.Top + th / 2, ts, true, Th.Text);
@@ -192,7 +195,10 @@ sealed partial class Stage
             ui.Glow(r, rad, 22, 6, new SKColor(0, 0, 0, 130));
             ui.Fill(r, rad, Th.NodeBg);
             c.Save();
-            using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+            // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
+        // rect clip instead, their corners are a pixel or two.
+        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
+        else c.ClipRect(r);
             paint.Color = SKColors.White; paint.Style = SKPaintStyle.Fill; paint.FilterQuality = SKFilterQuality.Medium;
             bool drawn = m.Asset.Ready && m.Asset.DrawFrame(c, r, paint, time);
             paint.FilterQuality = SKFilterQuality.None;
@@ -242,9 +248,12 @@ sealed partial class Stage
             ui.Glow(r, rad, 18, 5, new SKColor(0, 0, 0, 120));
             if (sel > 0.01f) { var g = r; g.Inflate(2, 2); ui.Glow(g, rad, 20, 0, ZoneCol.A(0.5f * sel)); }
             ui.Fill(r, rad, Th.Mix(new SKColor(22, 22, 34), new SKColor(30, 30, 46), hot * 0.6f + sel * 0.4f));
-            float hh = HeaderH(r);
+        float hh = HeaderH(r);
             c.Save();
-            using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+            // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
+        // rect clip instead, their corners are a pixel or two.
+        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
+        else c.ClipRect(r);
             ui.Fill(new SKRect(r.Left, r.Top, r.Right, r.Top + hh), 0, ZoneCol.A(0.30f + 0.12f * hot));
             DrawZoneCurve(q, r, Math.Max(hot, sel));
             c.Restore();
@@ -435,20 +444,34 @@ sealed partial class Stage
         n.Clip.Need(Clip.Peaks, r.Width > 40 ? 1 : 2);
         float lift = n.Lift.X, sel = n.Sel.X, hot = n.Hot.X, live = n.Live.X;
         var col = NodeColor(n);
+        if (r.Height < 9 || r.Width < 4)
+        {
+            // Far out: a node is a few pixels, so it is a plain tinted bar (no shadow, clip, waveform or text).
+            paint.Style = SKPaintStyle.Fill; paint.Shader = null; paint.IsAntialias = false;
+            paint.Color = sel > 0.5f ? Th.Accent : live > 0.5f ? Th.Mix(col, SKColors.White, 0.5f) : col.A(n.Mute ? 0.35f : 0.75f);
+            c.DrawRect(r.Left, r.Top, Math.Max(1, r.Width), Math.Max(1, r.Height), paint);
+            paint.IsAntialias = true;
+            return;
+        }
         float rad = Math.Min(11, Math.Min(r.Height / 5, r.Width / 2));
         c.Save();
         float pop = n.Pop.X;
         if (pop != 1) c.Scale(pop, pop, Math.Clamp(r.MidX, 0, W), r.MidY);
         if (lift > 0.001f) c.Translate(0, -3 * lift);
 
-        ui.Glow(r, rad, 18 + 30 * lift, 5 + 14 * lift, new SKColor(0, 0, 0, (byte)(120 + 80 * lift)));
-        if (live > 0.01f) ui.Glow(r, rad, 26, 0, col.A(0.45f * live));
-        if (sel > 0.01f) { var g = r; g.Inflate(2, 2); ui.Glow(g, rad, 20, 0, Th.Accent.A(0.5f * sel)); }
+        // One soft layer per card: the drop shadow, which a selection glow replaces (both would double the fill).
+        if ((r.Height >= 24 || lift > 0.01f) && !(sel > 0.99f && r.Height >= 24)) ui.Glow(r, rad, 18 + 30 * lift, 5 + 14 * lift, new SKColor(0, 0, 0, (byte)((120 + 80 * lift) * (1 - sel))));
+        if (live > 0.01f) ui.Glow(r, rad, r.Height >= 24 ? 26 : 10, 0, col.A(0.45f * live));
+        // Glows are fill-rate: on small cards (lots of them on screen) the accent outline says "selected" well enough.
+        if (sel > 0.01f && r.Height >= 24) { var g = r; g.Inflate(2, 2); ui.Glow(g, rad, 20, 0, Th.Accent.A(0.5f * sel)); }
         ui.Fill(r, rad, Th.Mix(Th.NodeBg, new SKColor(36, 40, 50), hot * 0.6f + sel * 0.4f));
 
         float hh = HeaderH(r);
         c.Save();
-        using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+        // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
+        // rect clip instead, their corners are a pixel or two.
+        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
+        else c.ClipRect(r);
         using (var sh = SKShader.CreateLinearGradient(new SKPoint(0, r.Top), new SKPoint(0, r.Top + Math.Max(1, hh)), new[] { col.A(0.42f + 0.12f * hot), col.A(0.16f) }, SKShaderTileMode.Clamp))
         {
             paint.Shader = sh; paint.Style = SKPaintStyle.Fill;
@@ -799,7 +822,10 @@ sealed partial class Stage
                 {
                     if (glassBlur == null || glassSigma != sigma) { glassBlur?.Dispose(); glassBlur = SKImageFilter.CreateBlur(sigma, sigma, SKShaderTileMode.Clamp); glassSigma = sigma; }
                     c.Save();
-                    using (var rr = new SKRoundRect(r, rad)) c.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+                    // An anti-aliased rounded clip makes a coverage mask per node; small cards (many on screen) take a plain
+        // rect clip instead, their corners are a pixel or two.
+        if (r.Height > 48 && r.Width > 48) { using var rr = new SKRoundRect(r, rad); c.ClipRoundRect(rr, SKClipOperation.Intersect, true); }
+        else c.ClipRect(r);
                     c.ResetMatrix();
                     glassPaint.ImageFilter = glassBlur;
                     glassPaint.Color = SKColors.White.WithAlpha((byte)(255 * alpha));
