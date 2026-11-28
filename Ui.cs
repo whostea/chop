@@ -1,189 +1,227 @@
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
+using SkiaSharp;
 
 namespace Chop;
 
 static class Th
 {
-    public static readonly Color Bg = Color.FromArgb(14, 15, 18);
-    public static readonly Color Panel = Color.FromArgb(21, 23, 27);
-    public static readonly Color Ctl = Color.FromArgb(34, 37, 44);
-    public static readonly Color CtlHot = Color.FromArgb(44, 48, 57);
-    public static readonly Color Text = Color.FromArgb(205, 209, 217);
-    public static readonly Color Dim = Color.FromArgb(110, 117, 130);
-    public static readonly Color Wave = Color.FromArgb(86, 94, 110);
-    public static readonly Color Accent = Color.FromArgb(255, 92, 147);
-    public static readonly Font Font = new("Segoe UI", 9f);
-    public static readonly Font Small = new("Segoe UI", 8f);
+    public static readonly SKColor Bg = new(11, 12, 15), Grid = new(19, 21, 26), GridMajor = new(27, 30, 37), Axis = new(46, 51, 63);
+    public static readonly SKColor Panel = new(21, 23, 29), Ctl = new(35, 39, 48), CtlHot = new(48, 53, 65), Line = new(52, 58, 71);
+    public static readonly SKColor Text = new(222, 226, 234), Dim = new(124, 132, 148), Accent = new(255, 92, 147);
+    public static readonly SKColor StartCol = new(94, 230, 160), EndCol = new(255, 176, 84), NodeBg = new(26, 29, 36);
 
-    public static GraphicsPath Round(RectangleF r, float rad)
+    public static SKColor Mix(SKColor a, SKColor b, float t)
     {
-        var p = new GraphicsPath();
-        float d = rad * 2;
-        p.AddArc(r.X, r.Y, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
+        t = Math.Clamp(t, 0, 1);
+        return new SKColor((byte)(a.Red + (b.Red - a.Red) * t), (byte)(a.Green + (b.Green - a.Green) * t), (byte)(a.Blue + (b.Blue - a.Blue) * t), (byte)(a.Alpha + (b.Alpha - a.Alpha) * t));
     }
 
-    public static void Setup(Graphics g)
-    {
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-    }
-
-    public static readonly StringFormat Center = new() { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+    public static SKColor A(this SKColor c, float alpha) => c.WithAlpha((byte)Math.Clamp(c.Alpha * alpha, 0, 255));
 
     public static string Time(double sec, int dec = 3)
     {
-        if (sec < 0) sec = 0;
+        if (double.IsNaN(sec) || sec < 0) sec = 0;
         int m = (int)(sec / 60);
         double s = sec - m * 60;
-        string f = dec == 0 ? "00" : "00." + new string('0', dec);
-        // Avoid "0:60.000" from rounding.
-        if (Math.Round(s, dec) >= 60) { m++; s = 0; }
-        return m + ":" + s.ToString(f);
+        if (Math.Round(s, dec) >= 60) { m++; s = 0; } // avoid "0:60.000" from rounding
+        return m + ":" + s.ToString(dec == 0 ? "00" : "00." + new string('0', dec));
     }
 }
 
-enum Glyph { None, Play }
-
-/// <summary>Flat button / toggle. Never takes focus so Space stays a global hotkey.</summary>
-sealed class Chip : Control
+/// <summary>
+/// Tiny immediate-mode UI on a Skia canvas: every widget is drawn and hit-tested in the same call,
+/// and each one owns a few springs (hover, press, value) so everything eases instead of snapping.
+/// </summary>
+sealed class Ui
 {
-    public bool Toggle; public Glyph Glyph;
-    bool chk, hot, down, dragged; Point downAt;
-    public event Action Clicked, Dragged;
+    public SKCanvas C;
+    public float Mx, My, Dt, Wheel;
+    public bool Down, Pressed, Released, Double, RPressed, Enabled = true;
+    /// <summary>Widget that captured the mouse on press; released at the end of the frame the button goes up.</summary>
+    public string Active;
 
-    public bool Checked { get => chk; set { if (chk != value) { chk = value; Invalidate(); } } }
+    readonly Dictionary<string, Spring> springs = new();
+    readonly SKPaint p = new() { IsAntialias = true }, tp = new() { IsAntialias = true, SubpixelText = true };
+    static readonly SKTypeface Regular = Face(SKFontStyleWeight.Normal), Bold = Face(SKFontStyleWeight.SemiBold);
 
-    public Chip()
+    static SKTypeface Face(SKFontStyleWeight w)
     {
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        SetStyle(ControlStyles.Selectable, false);
-        Font = Th.Font;
-    }
-
-    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
-    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); }
-
-    protected override void OnMouseDown(MouseEventArgs e)
-    {
-        if (e.Button != MouseButtons.Left) return;
-        down = true; dragged = false; downAt = e.Location;
-    }
-
-    protected override void OnMouseMove(MouseEventArgs e)
-    {
-        if (!down || dragged || Dragged == null) return;
-        var ds = SystemInformation.DragSize;
-        if (Math.Abs(e.X - downAt.X) < ds.Width / 2 && Math.Abs(e.Y - downAt.Y) < ds.Height / 2) return;
-        dragged = true; down = false; Capture = false;
-        Dragged();
-    }
-
-    protected override void OnMouseUp(MouseEventArgs e)
-    {
-        if (!down) return;
-        down = false;
-        if (dragged || !ClientRectangle.Contains(e.Location)) return;
-        if (Toggle) Checked = !Checked;
-        Clicked?.Invoke();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics; Th.Setup(g);
-        g.Clear(Th.Panel);
-        var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
-        bool on = Toggle && chk;
-        using (var p = Th.Round(r, 5 * DeviceDpi / 96f))
-        using (var b = new SolidBrush(on ? Th.Accent : hot ? Th.CtlHot : Th.Ctl))
-            g.FillPath(b, p);
-        using var fg = new SolidBrush(on ? Th.Bg : Th.Text);
-        if (Glyph == Glyph.Play)
+        foreach (string f in new[] { "Inter", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", "Noto Sans", "DejaVu Sans" })
         {
-            float s = Height * 0.19f, cx = Width / 2f, cy = Height / 2f;
-            if (chk) g.FillRectangle(fg, cx - s, cy - s, s * 2, s * 2);
-            else g.FillPolygon(fg, new[] { new PointF(cx - s * 0.8f, cy - s * 1.1f), new PointF(cx + s * 1.2f, cy), new PointF(cx - s * 0.8f, cy + s * 1.1f) });
+            var t = SKTypeface.FromFamilyName(f, w, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright);
+            if (t != null && t.FamilyName.Equals(f, StringComparison.OrdinalIgnoreCase)) return t;
         }
-        else g.DrawString(Text, Font, fg, r, Th.Center);
+        return SKTypeface.FromFamilyName(null, w, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright) ?? SKTypeface.Default;
     }
-}
 
-/// <summary>Compact value bar: drag to change, wheel for fine steps, double/right click to reset.</summary>
-sealed class Slider : Control
-{
-    public double Min = 0, Max = 1, Default = 0, Step = 0.01, Snap = 0;
-    public Func<double, string> Fmt = v => v.ToString("0.00");
-    double? cur; bool drag, hot; // unset until first change, so the control starts at Default
-    double val => cur ?? Default;
-    public event Action Changed;
-
-    public double Value
+    public Spring Sp(string id, float init = 0, float k = 420, float d = 1)
     {
-        get => val;
-        set
+        if (!springs.TryGetValue(id, out var s)) springs[id] = s = new Spring(init, k, d);
+        return s;
+    }
+
+    public bool Hot(SKRect r) => Enabled && r.Contains(Mx, My);
+
+    public void EndFrame() { if (!Down) Active = null; }
+
+    // ---------- drawing ----------
+
+    public void Fill(SKRect r, float rad, SKColor c)
+    {
+        p.Style = SKPaintStyle.Fill; p.Color = c; p.Shader = null; p.MaskFilter = null;
+        C.DrawRoundRect(r, rad, rad, p);
+    }
+
+    public void Stroke(SKRect r, float rad, SKColor c, float w = 1)
+    {
+        p.Style = SKPaintStyle.Stroke; p.StrokeWidth = w; p.Color = c; p.Shader = null; p.MaskFilter = null;
+        C.DrawRoundRect(r, rad, rad, p);
+        p.Style = SKPaintStyle.Fill;
+    }
+
+    public void Line(float x0, float y0, float x1, float y1, SKColor c, float w = 1)
+    {
+        p.Style = SKPaintStyle.Stroke; p.StrokeWidth = w; p.Color = c; p.Shader = null; p.MaskFilter = null;
+        C.DrawLine(x0, y0, x1, y1, p);
+        p.Style = SKPaintStyle.Fill;
+    }
+
+    /// <summary>Soft drop shadow / glow behind a rounded rect.</summary>
+    public void Glow(SKRect r, float rad, float blur, float dy, SKColor c)
+    {
+        using var mf = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, blur * 0.5f);
+        p.Style = SKPaintStyle.Fill; p.Color = c; p.Shader = null; p.MaskFilter = mf;
+        r.Offset(0, dy);
+        C.DrawRoundRect(r, rad, rad, p);
+        p.MaskFilter = null;
+    }
+
+    public float Measure(string s, float size, bool bold = false)
+    {
+        tp.Typeface = bold ? Bold : Regular; tp.TextSize = size;
+        return tp.MeasureText(s);
+    }
+
+    /// <summary>Draws text vertically centred on cy. align: -1 left, 0 centre, 1 right. Returns the width.</summary>
+    public float Text(string s, float x, float cy, float size, SKColor c, bool bold = false, int align = -1)
+    {
+        if (string.IsNullOrEmpty(s)) return 0;
+        tp.Typeface = bold ? Bold : Regular; tp.TextSize = size; tp.Color = c;
+        float w = tp.MeasureText(s);
+        var m = tp.FontMetrics;
+        float bx = align < 0 ? x : align == 0 ? x - w / 2 : x - w;
+        C.DrawText(s, bx, cy - (m.Ascent + m.Descent) / 2, tp);
+        return w;
+    }
+
+    /// <summary>Shortens text with an ellipsis so it fits maxW.</summary>
+    public string Fit(string s, float maxW, float size, bool bold = false)
+    {
+        if (Measure(s, size, bold) <= maxW) return s;
+        int n = s.Length;
+        while (n > 1 && Measure(s[..n] + "…", size, bold) > maxW) n--;
+        return n <= 1 ? "" : s[..n] + "…";
+    }
+
+    /// <summary>Floating panel: shadow, translucent body, hairline highlight.</summary>
+    public void Card(SKRect r, float rad, float alpha = 1)
+    {
+        Glow(r, rad, 34, 10, new SKColor(0, 0, 0, (byte)(130 * alpha)));
+        Fill(r, rad, Th.Panel.A(0.96f * alpha));
+        Stroke(r, rad, new SKColor(255, 255, 255, (byte)(22 * alpha)));
+    }
+
+    // ---------- widgets ----------
+
+    public bool Button(string id, SKRect r, string label, bool on = false, bool primary = false, bool enabled = true, float size = 12.5f)
+    {
+        bool hot = enabled && Hot(r);
+        if (hot && Pressed) Active = id;
+        bool held = Active == id && Down;
+        bool click = Active == id && Released && hot;
+        float h = Sp(id + "h").To(hot ? 1 : 0, Dt), pr = Sp(id + "p", 0, 900, 0.75f).To(held ? 1 : 0, Dt), o = Sp(id + "o").To(on || primary ? 1 : 0, Dt);
+        float sc = 1 - 0.06f * pr;
+        C.Save();
+        C.Scale(sc, sc, r.MidX, r.MidY);
+        float rad = Math.Min(10, r.Height / 2);
+        var col = Th.Mix(Th.Mix(Th.Ctl, Th.CtlHot, h), Th.Mix(Th.Accent, new SKColor(255, 130, 172), h), o);
+        if (o > 0.01f) Glow(r, rad, 16, 3, Th.Accent.A(0.35f * o));
+        Fill(r, rad, enabled ? col : Th.Ctl.A(0.5f));
+        Text(label, r.MidX, r.MidY, size, enabled ? Th.Mix(Th.Text, new SKColor(20, 10, 14), o) : Th.Dim.A(0.6f), o > 0.5f, 0);
+        C.Restore();
+        return click;
+    }
+
+    /// <summary>Value bar: drag to change, wheel for fine steps, double or right click to reset.</summary>
+    public bool Slider(string id, SKRect r, string label, ref double v, double min, double max, double def, double step, Func<double, string> fmt, double snap = 0)
+    {
+        bool hot = Hot(r), changed = false;
+        double nv = v;
+        if (hot && Pressed) { Active = id; if (Double) nv = def; }
+        if (hot && RPressed) nv = def;
+        bool held = Active == id && Down;
+        if (held && !Double)
         {
-            double v = Math.Clamp(Math.Round(value / Step) * Step, Min, Max);
-            if (v == val) return;
-            cur = v; Invalidate(); Changed?.Invoke();
+            nv = min + (max - min) * Math.Clamp((Mx - r.Left - 6) / Math.Max(1, r.Width - 12), 0, 1);
+            if (snap > 0 && Math.Abs(nv - def) < snap) nv = def;
         }
+        if (hot && Wheel != 0) { nv = v + Math.Sign(Wheel) * step; Wheel = 0; }
+        nv = Math.Clamp(Math.Round(nv / step) * step, min, max);
+        if (nv != v) { v = nv; changed = true; }
+
+        float h = Sp(id + "h").To(hot || held ? 1 : 0, Dt), pr = Sp(id + "p", 0, 700, 0.8f).To(held ? 1 : 0, Dt);
+        float t = Sp(id + "v", (float)((v - min) / (max - min)), 520, 0.85f).To((float)((v - min) / (max - min)), Dt);
+        float t0 = (float)((def - min) / (max - min));
+        float rad = Math.Min(10, r.Height / 2);
+        Fill(r, rad, Th.Mix(Th.Ctl, Th.CtlHot, h * 0.6f));
+        C.Save();
+        using (var rr = new SKRoundRect(r, rad)) C.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+        float x0 = r.Left + 6 + (r.Width - 12) * Math.Min(t, t0), x1 = r.Left + 6 + (r.Width - 12) * Math.Max(t, t0);
+        bool moved = Math.Abs(v - def) > step / 2;
+        if (x1 - x0 > 0.5f) Fill(new SKRect(x0, r.Top, x1, r.Bottom), 0, Th.Accent.A(0.42f + 0.2f * h));
+        C.Restore();
+        float tx = r.Left + 6 + (r.Width - 12) * t, th = r.Height * (0.78f + 0.12f * h + 0.1f * pr);
+        if (moved || h > 0.01f) Glow(new SKRect(tx - 2, r.MidY - th / 2, tx + 2, r.MidY + th / 2), 2, 10, 0, Th.Accent.A(0.6f * Math.Max(h, moved ? 0.5f : 0)));
+        // The thumb is split in two so it never crosses the label or the value text.
+        float tg = Math.Min(8, th / 2 - 2);
+        Fill(new SKRect(tx - 1.5f, r.MidY - th / 2, tx + 1.5f, r.MidY - tg), 1.5f, moved ? Th.Accent : Th.Dim);
+        Fill(new SKRect(tx - 1.5f, r.MidY + tg, tx + 1.5f, r.MidY + th / 2), 1.5f, moved ? Th.Accent : Th.Dim);
+        Text(label, r.Left + 12, r.MidY, 11.5f, Th.Dim);
+        Text(fmt(v), r.Right - 12, r.MidY, 12, Th.Text, false, 1);
+        return changed;
     }
 
-    /// <summary>Set the value without raising Changed (used when syncing the UI to the model).</summary>
-    public void Set(double v) { cur = Math.Clamp(Math.Round(v / Step) * Step, Min, Max); Invalidate(); }
-
-    public Slider()
+    /// <summary>Segmented choice with a pill that slides to the selected item.</summary>
+    public int Segments(string id, SKRect r, string[] items, int sel)
     {
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        SetStyle(ControlStyles.Selectable, false);
-        SetStyle(ControlStyles.StandardDoubleClick, true);
-        Font = Th.Font;
+        float rad = Math.Min(10, r.Height / 2), w = r.Width / items.Length;
+        Fill(r, rad, Th.Ctl);
+        float x = Sp(id + "x", sel, 520, 0.8f).To(sel, Dt);
+        var pill = new SKRect(r.Left + x * w + 2, r.Top + 2, r.Left + (x + 1) * w - 2, r.Bottom - 2);
+        Glow(pill, rad - 2, 12, 2, Th.Accent.A(0.3f));
+        Fill(pill, rad - 2, Th.Accent);
+        for (int i = 0; i < items.Length; i++)
+        {
+            var ir = new SKRect(r.Left + i * w, r.Top, r.Left + (i + 1) * w, r.Bottom);
+            string iid = id + i;
+            if (Hot(ir) && Pressed) Active = iid;
+            if (Active == iid && Released && Hot(ir)) sel = i;
+            float near = 1 - Math.Min(1, Math.Abs(x - i));
+            Text(items[i], ir.MidX, ir.MidY, 12, Th.Mix(Hot(ir) ? Th.Text : Th.Dim, new SKColor(20, 10, 14), near), near > 0.5f, 0);
+        }
+        return sel;
     }
 
-    void SetFromX(int x)
+    /// <summary>iOS-style switch.</summary>
+    public bool Switch(string id, SKRect r, bool on)
     {
-        double v = Min + (Max - Min) * Math.Clamp(x / (double)Math.Max(1, Width - 1), 0, 1);
-        if (Snap > 0 && Math.Abs(v - Default) < Snap) v = Default;
-        Value = v;
-    }
-
-    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); }
-    protected override void OnMouseDown(MouseEventArgs e)
-    {
-        if (e.Button == MouseButtons.Right) { Value = Default; return; }
-        if (e.Button != MouseButtons.Left) return;
-        if (e.Clicks >= 2) { drag = false; Value = Default; return; }
-        drag = true; SetFromX(e.X);
-    }
-    protected override void OnMouseMove(MouseEventArgs e) { if (drag) SetFromX(e.X); }
-    protected override void OnMouseUp(MouseEventArgs e) { drag = false; }
-    protected override void OnMouseWheel(MouseEventArgs e) { Value = val + Math.Sign(e.Delta) * Step; }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics; Th.Setup(g);
-        g.Clear(Th.Panel);
-        var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
-        float rad = 5 * DeviceDpi / 96f;
-        using var p = Th.Round(r, rad);
-        using (var b = new SolidBrush(hot ? Th.CtlHot : Th.Ctl)) g.FillPath(b, p);
-        // Fill grows from the default value so "no change" reads as an empty bar.
-        double t0 = (Default - Min) / (Max - Min), t1 = (val - Min) / (Max - Min);
-        float x0 = (float)(Math.Min(t0, t1) * r.Width), x1 = (float)(Math.Max(t0, t1) * r.Width);
-        var clip = g.Clip;
-        g.SetClip(p, CombineMode.Intersect);
-        using (var b = new SolidBrush(Color.FromArgb(val == Default ? 0 : 150, Th.Accent)))
-            g.FillRectangle(b, x0, 0, Math.Max(0, x1 - x0), Height);
-        using (var b = new SolidBrush(val == Default ? Th.Dim : Th.Accent))
-            g.FillRectangle(b, (float)(t1 * (r.Width - 2)), 0, 2, Height);
-        g.Clip = clip;
-        using var fg = new SolidBrush(Th.Text);
-        g.DrawString(Fmt(val), Font, fg, r, Th.Center);
+        bool hot = Hot(r);
+        if (hot && Pressed) Active = id;
+        if (Active == id && Released && hot) on = !on;
+        float o = Sp(id + "o", on ? 1 : 0, 520, 0.7f).To(on ? 1 : 0, Dt);
+        Fill(r, r.Height / 2, Th.Mix(Th.Ctl, Th.Accent, o));
+        float kr = r.Height / 2 - 3, kx = r.Left + r.Height / 2 + (r.Width - r.Height) * o;
+        p.Color = SKColors.White; p.Style = SKPaintStyle.Fill;
+        C.DrawCircle(kx, r.MidY, kr, p);
+        return on;
     }
 }

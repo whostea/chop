@@ -1,56 +1,59 @@
 # Chop
 
-A tiny, fast half-DAW for Windows, laid out like REAPER: drop tracks in, cut, move, change speed and volume, then drag the result straight out into Explorer, a DAW or a messenger.
+An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, Y is free**. Whatever overlaps in time plays together — stack files in a column and you get a mix, put them in a row and you get a sequence. No tracks, no wires. Cut, move, speed up, fade, then drag the result straight out into Explorer, a DAW or a messenger.
 
 ![Chop](docs/screenshot.png)
 
-## Features
+## What it does
 
-- **Tracks and items.** Track panels on the left (volume, mute, solo), a timeline with items on the right. Move items in time and between tracks, trim their edges, split, duplicate, fade in/out. Full undo/redo.
-- **Drag in, drag out.** Drop any audio files on a lane; drag the time selection (from the ruler) or the `DRAG OUT` button to wherever you need the rendered file.
-- **Instant open.** Decoding is progressive: the window is usable right away and waveforms fill in while files load (an hour-long MP3 opens in ~30 ms and finishes decoding in ~5 s).
-- **Per-item speed 0.5x – 2x.** With `keep pitch` off it is classic nightcore (pitch follows speed); with it on the pitch stays put (time-stretch). Plus pitch shift ±12 semitones.
-- **Volume everywhere:** master, per track, per item. Normalize on export.
-- **What you hear is what you export.** Playback and export run through the same mixer.
-- **WAV (16/24-bit) or MP3 (128–320 kbps)** output.
-- **Self-updating.** Checks GitHub releases on start; one click (or automatically, if enabled in settings) installs the new version.
-- Reads MP3, WAV, FLAC, OGG, M4A/AAC out of the box; anything else (Opus, video files, multichannel) through `ffmpeg` if it is on `PATH`.
+- **Canvas, not tracks.** Navigate it like a node graph: right-drag pans (with inertia), the wheel zooms at the cursor, `F` frames everything. Nodes snap to each other, to the markers and to the playhead.
+- **Start and end markers.** The playhead runs from `START` to `END`; that stretch is also what gets exported. Drag the flags on the ruler, or press `[` and `]` at the playhead.
+- **Lengths before decoding.** The duration is read from the file header in well under a millisecond (WAV, AIFF, FLAC, MP3, Ogg Vorbis/Opus, MP4/M4A), so a dragged file already shows its real size while it is still in the air. Decoding then streams in behind it and the node is playable right away.
+- **Fast mixer.** Playback and export share one engine; an export of a few minutes takes tens of milliseconds (hundreds of times faster than realtime), voices render in parallel, and the current range is pre-rendered in the background so dragging it out is instant.
+- **Per-node speed 0.5× – 2×.** `keep pitch` off is classic nightcore (pitch follows speed); on keeps the pitch (time-stretch). Plus pitch shift ±12 semitones, gain, mute, fades, trim, split, duplicate. Full undo/redo.
+- **Two volumes.** `master` is part of the mix and of the export; `app` only changes what you hear.
+- **Springs everywhere.** Camera, cards, sliders, panels and the playhead ease with damped springs instead of snapping.
+- **WAV (16 / 24-bit, 32-bit float) or MP3** output. MP3 export currently needs Windows.
+- **Cross-platform:** C# on Avalonia + Skia. WASAPI on Windows, OpenAL Soft on Linux and macOS. Only the Windows build is tested so far.
+- **Self-updating** from GitHub releases (Windows), with an installer.
 
 ## Controls
 
 | Action | How |
 | --- | --- |
-| Add audio | drop files on a lane (below the last track = new track), or `Ctrl+O` |
-| Select / move an item | click / drag it; `Ctrl`+click adds to the selection |
-| Trim | drag an item's left or right edge |
-| Fade in / out | drag the handle in an item's top corner |
-| Split at the edit cursor | `S` |
-| Delete / duplicate items | `Del` / `Ctrl+D` |
-| Time selection | drag on the ruler or on empty lane space (right-drag works over items too); double-click an item to select its range |
-| Edit cursor | click on the ruler or empty space |
-| Drag the result out | drag from inside the time selection on the ruler, or from the `DRAG OUT` button |
-| Copy the result as a file | `Ctrl+C` or click `DRAG OUT` |
-| Save as… | `Ctrl+S` |
-| Play / stop, loop the time selection | `Space`, `L` |
-| Speed, pitch, item volume | sliders in the bottom bar: they act on the selected items, or on all items when nothing is selected |
-| Track volume / mute / solo / remove | track panel on the left; double-click below the tracks or `Ctrl+T` adds a track |
+| Add audio | drop files on the canvas (hold `Shift` to stack them as a column), or `Ctrl+O` |
+| Pan / zoom | right or middle drag / wheel. `Ctrl`+wheel: node height, `Shift`/`Alt`+wheel: scroll |
+| Frame everything / the selection | `F` |
+| Move a node | drag it. `Alt`: leave a copy behind, `Shift`: no snapping |
+| Trim / fade | drag a node's edge / the dots in its top corners |
+| Select | click, `Ctrl`/`Shift`+click, or drag a box on empty space |
+| Playhead | click empty space or the ruler; drag on the ruler to scrub |
+| Start / end | drag the `START` / `END` flags, or `[` / `]` (also `I` / `O`) at the playhead. Double-click a flag to reset it, double-click a node to put the markers around it |
+| Play / stop, loop | `Space`, `L` |
+| Split at the playhead | `S` |
+| Delete, duplicate, mute | `Del`, `Ctrl+D`, `M` |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
-| Zoom / scroll | wheel / `Shift`+wheel; `Ctrl`+wheel changes track height, `Alt`+wheel scrolls tracks, middle-drag pans |
-| Zoom to fit | `F` |
-| No snapping | hold `Shift` while dragging |
+| Speed, pitch, gain | the bar that appears when nodes are selected |
+| Drag the result out | drag the `DRAG OUT` button; a plain click or `Ctrl+C` copies it as a file |
+| Save as, open export folder | `Ctrl+S`, `Ctrl+E` |
 | Reset a slider | double-click or right-click it |
-| Clear selections | `Esc` |
-| Settings | `set` button |
+| All shortcuts | `F1` |
 
-What gets exported: the time selection if there is one, otherwise the span of the selected items, otherwise the whole project — always the full mix of audible tracks. Exports go to `Music\Chop` (changeable in settings) and are never overwritten, so a DAW that references a dropped file keeps working.
+Exports go to `Music\Chop` (changeable in settings) and are never overwritten, so a DAW that references a dropped file keeps working.
 
 ## Install
 
-Download `ChopSetup.exe` from [Releases](../../releases) and run it: it installs for the current user (no admin rights), adds shortcuts and an entry in "Installed apps". `Chop.exe` from the same page is the portable version.
+**Windows:** download `ChopSetup.exe` from [Releases](../../releases) and run it — it installs for the current user (no admin rights) and adds shortcuts. `Chop.exe` from the same page is the portable version. Both need the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (x64); Windows offers to download it if it is missing.
 
-Both need the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (x64); Windows offers to download it if it is missing.
+**Linux / macOS:** build from source (needs the .NET 10 SDK; `ffmpeg` on `PATH` is used for formats other than WAV, Ogg and MP3):
 
-## Build
+```
+dotnet publish Chop.csproj -c Release -r linux-x64 --self-contained false -o out
+```
+
+(`osx-arm64` / `osx-x64` for macOS.) Keep it as a folder there: the bundled OpenAL library is loaded from next to the executable.
+
+## Build (Windows)
 
 ```
 powershell -ExecutionPolicy Bypass -File build.ps1
@@ -58,10 +61,14 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 produces `dist\Chop.exe` and `dist\ChopSetup.exe`. The version lives in `Directory.Build.props`; a release is a GitHub release tagged `vX.Y.Z` with both files attached (the updater looks for the asset named `Chop.exe`).
 
+Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image).
+
 ## Credits
 
-- [NAudio](https://github.com/naudio/NAudio) and [NAudio.Vorbis](https://github.com/naudio/Vorbis) (MIT) — decoding, playback, encoding
+- [Avalonia](https://github.com/AvaloniaUI/Avalonia) and [SkiaSharp](https://github.com/mono/SkiaSharp) (MIT) — window and drawing
+- [NAudio](https://github.com/naudio/NAudio), [NVorbis](https://github.com/NVorbis/NVorbis), [NLayer](https://github.com/naudio/NLayer) (MIT) — decoding, WASAPI, encoding
 - [SoundTouch.Net](https://github.com/owoudenberg/soundtouch.net) (LGPL-2.1) — time-stretch and pitch shift
+- [Silk.NET](https://github.com/dotnet/Silk.NET) (MIT) with [OpenAL Soft](https://github.com/kcat/openal-soft) (LGPL-2.0) — audio output on Linux and macOS
 
 ## License
 
