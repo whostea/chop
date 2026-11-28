@@ -7,4 +7,9 @@ dotnet publish Chop.csproj @common -p:IncludeNativeLibrariesForSelfExtract=true 
 if ($LASTEXITCODE) { exit 1 }
 dotnet publish setup\ChopSetup.csproj @common -p:DebugType=none -o dist
 if ($LASTEXITCODE) { exit 1 }
-Get-ChildItem dist\*.exe | Select-Object Name, Length
+# Compressed copy for the updater (about 2.5x smaller; GitHub downloads can be slow).
+$src = [IO.File]::OpenRead("$PSScriptRoot\dist\Chop.exe")
+$dst = [IO.File]::Create("$PSScriptRoot\dist\Chop.exe.gz")
+$gz = New-Object IO.Compression.GZipStream($dst, [IO.Compression.CompressionLevel]::Optimal)
+$src.CopyTo($gz); $gz.Dispose(); $dst.Dispose(); $src.Dispose()
+Get-ChildItem dist\Chop.exe, dist\Chop.exe.gz, dist\ChopSetup.exe | Select-Object Name, Length

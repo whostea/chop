@@ -565,6 +565,7 @@ static class Tests
         s.Press(Key.F1); Run(s, surf, 0.8);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".help.png", data.ToArray());
         s.Press(Key.F1);
+        s.FakeDownload(true);
         s.OpenSettings(); Run(s, surf, 0.8);
         using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 100)) File.WriteAllBytes(png + ".settings.png", data.ToArray());
         return 0;
@@ -574,8 +575,12 @@ static class Tests
     {
         var info = Task.Run(Updater.Check).Result;
         if (info == null) { File.WriteAllText(report, $"current {Updater.Current}: up to date"); return 0; }
-        Task.Run(() => Updater.Apply(info)).Wait();
-        File.WriteAllText(report, $"current {Updater.Current} -> {info.Version}, sha256 from release: {info.Sha256 != null}, swapped");
+        var sw = Stopwatch.StartNew();
+        var job = Task.Run(() => Updater.Apply(info));
+        var log = new StringBuilder();
+        while (!job.Wait(2000)) log.AppendLine($"{sw.Elapsed.TotalSeconds:0}s: {Updater.Got}/{Updater.Total} bytes, {Updater.Speed / 1e3:0} KB/s");
+        job.Wait();
+        File.WriteAllText(report, $"current {Updater.Current} -> {info.Version}, compressed: {info.GzUrl != null}, sha256 from release: {info.Sha256 != null}, swapped in {sw.Elapsed.TotalSeconds:0.0} s" + Environment.NewLine + log);
         return 0;
     }
 }

@@ -95,7 +95,7 @@ sealed partial class Stage
     bool settings, help; readonly Spring settingsA = new(0, 420, 0.85f), helpA = new(0, 420, 0.85f), inspA = new(0, 420, 0.8f), emptyA = new(1, 200, 1);
     readonly List<(string text, float age)> toasts = new();
     string title = "";
-    Updater.Info update; bool updateReady, updateBusy; string updateStatus = "";
+    Updater.Info update; bool updateReady, updateBusy; volatile bool downloading; string updateStatus = "";
 
     double X2T(float x) => camT + (x - SB) / pps;
     float T2X(double t) => SB + (float)((t - camT) * pps);
@@ -1221,7 +1221,11 @@ sealed partial class Stage
             {
                 var info = await Updater.Check();
                 bool applied = false;
-                if (info != null && Cfg.I.AutoInstall && Updater.CanSelfUpdate) { await Updater.Apply(info); applied = true; }
+                if (info != null && Cfg.I.AutoInstall && Updater.CanSelfUpdate)
+                {
+                    downloading = true;
+                    try { await Updater.Apply(info); applied = true; } finally { downloading = false; }
+                }
                 lock (Sync)
                 {
                     update = info; updateReady = applied;
@@ -1243,7 +1247,12 @@ sealed partial class Stage
         {
             try
             {
-                if (!updateReady) await Updater.Apply(update);
+                if (!updateReady)
+                {
+                    downloading = true;
+                    try { await Updater.Apply(update); } finally { downloading = false; }
+                }
+                lock (Sync) updateStatus = "restarting…";
                 Updater.Restart();
             }
             catch (Exception ex) { lock (Sync) { updateStatus = "failed: " + ex.Message; Toast("update failed: " + ex.Message); } }
@@ -1251,6 +1260,19 @@ sealed partial class Stage
             Host?.Frame();
         });
     }
+
+    /// <summary>"downloading 42% · 6.9 / 16.4 MB · 310 KB/s"</summary>
+    static string DownloadText()
+    {
+        long tot = Updater.Total, got = Math.Min(tot, Interlocked.Read(ref Updater.Got));
+        if (tot <= 0) return "connecting…";
+        double sp = Updater.Speed;
+        string speed = sp >= 1e6 ? $"{sp / 1e6:0.0} MB/s" : $"{sp / 1e3:0} KB/s";
+        string eta = sp > 1 ? $" · {Math.Max(0, (tot - got) / sp):0} s left" : "";
+        return $"{got * 100 / tot}% · {got / 1e6:0.0} / {tot / 1e6:0.0} MB · {speed}{eta}";
+    }
+
+    static float DownloadFrac => Updater.Total > 0 ? Math.Clamp(Interlocked.Read(ref Updater.Got) / (float)Updater.Total, 0, 1) : 0;
 
     // ---------- test hooks ----------
 
@@ -1260,6 +1282,8 @@ sealed partial class Stage
     public void Press(Key k, bool ctrl = false) { this.ctrl = ctrl; shift = alt = false; OnKey(k); this.ctrl = false; }
     public void Type(string s) => TypeText(s);
     public void OpenSettings() => settings = true;
+    /// <summary>Shows the download UI with made-up numbers (screenshots only).</summary>
+    public void FakeDownload(bool on) { downloading = on; update = on ? new Updater.Info(new Version(9, 9, 9), null, null, null) : null; Updater.Total = 16_400_000; Updater.Got = 6_900_000; Updater.Speed = 310_000; }
     public void SetCurveMode(bool on) => curveMode = on;
     public float ScreenX(double t) => T2X(t);
     public float ScreenY(double wy) => W2Y(wy);

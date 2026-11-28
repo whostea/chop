@@ -51,7 +51,10 @@ static class Updater
 {
     public const string Repo = "whostea/chop";
     public static string ReleasesPage => $"https://github.com/{Repo}/releases";
-    public sealed record Info(Version Version, string Url, string Sha256);
+    public sealed record Info(Version Version, string Url, string Sha256, string GzUrl);
+
+    /// <summary>Download progress for the UI: bytes so far, total (0 = unknown yet), bytes per second.</summary>
+    public static long Got, Total; public static double Speed;
 
     public static Version Current
     {
@@ -76,24 +79,134 @@ static class Updater
         using var doc = JsonDocument.Parse(await h.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest"));
         var root = doc.RootElement;
         if (!Version.TryParse(root.GetProperty("tag_name").GetString().TrimStart('v'), out var ver) || ver <= Current) return null;
-        string url = null, sha = null;
+        string url = null, sha = null, gz = null;
         foreach (var a in root.GetProperty("assets").EnumerateArray())
         {
-            if (a.GetProperty("name").GetString() != "Chop.exe") continue;
+            string name = a.GetProperty("name").GetString();
+            if (name == "Chop.exe.gz") { gz = a.GetProperty("browser_download_url").GetString(); continue; }
+            if (name != "Chop.exe") continue;
             url = a.GetProperty("browser_download_url").GetString();
             if (a.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String && d.GetString().StartsWith("sha256:")) sha = d.GetString()[7..];
         }
-        return new Info(ver, url, sha);
+        return new Info(ver, url, sha, gz);
     }
 
-    /// <summary>Downloads the new exe, verifies it and swaps it in. The new version runs on next start.</summary>
-    public static async Task Apply(Info info)
+    const int Piece = 512 * 1024, Workers = 8;
+
+    /// <summary>
+    /// GitHub's download servers can be very slow on a single connection (tens of KB/s) while another
+    /// connection to the same file is fast, so the file is fetched in small ranges by several connections
+    /// at once. A range that stalls is abandoned and fetched again, so one slow server never holds it up.
+    /// </summary>
+    static async Task<byte[]> Fetch(string url, CancellationToken ct)
+    {
+        using var h = new HttpClient(new SocketsHttpHandler { MaxConnectionsPerServer = Workers * 2, PooledConnectionLifetime = TimeSpan.FromSeconds(20) }) { Timeout = Timeout.InfiniteTimeSpan };
+        h.DefaultRequestHeaders.UserAgent.ParseAdd("Chop-Updater");
+        Got = 0; Total = 0; Speed = 0;
+        // Follow the redirect once to the storage URL and learn the size.
+        long len; string real;
+        using (var head = new HttpRequestMessage(HttpMethod.Get, url))
+        {
+            head.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct); cts.CancelAfter(TimeSpan.FromSeconds(30));
+            using var r = await h.SendAsync(head, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            r.EnsureSuccessStatusCode();
+            len = r.Content.Headers.ContentRange?.Length ?? r.Content.Headers.ContentLength ?? 0;
+            real = r.RequestMessage?.RequestUri?.ToString() ?? url;
+        }
+        if (len <= 0) throw new Exception("server did not report the file size");
+        Total = len;
+        var data = new byte[len];
+        int pieces = (int)((len + Piece - 1) / Piece), next = 0;
+        var done = new int[pieces];
+        var have = new long[pieces]; // most bytes any connection has received for each piece
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long lastGot = 0; double lastT = 0; int finished = 0;
+        // Cancelled once every piece is in, so duplicate fetches of the last pieces stop at once.
+        using var all = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        async Task<bool> One(int i)
+        {
+            long a = (long)i * Piece, b = Math.Min(len, a + Piece) - 1;
+            using var req = new HttpRequestMessage(HttpMethod.Get, real);
+            req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(a, b);
+            using var stall = CancellationTokenSource.CreateLinkedTokenSource(all.Token);
+            stall.CancelAfter(TimeSpan.FromSeconds(12));
+            long got = 0;
+            try
+            {
+                using var r = await h.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stall.Token);
+                if ((int)r.StatusCode != 206) return false;
+                using var s = await r.Content.ReadAsStreamAsync(stall.Token);
+                var buf = new byte[64 * 1024];
+                while (a + got <= b)
+                {
+                    int n = await s.ReadAsync(buf.AsMemory(0, (int)Math.Min(buf.Length, b - a - got + 1)), stall.Token);
+                    if (n <= 0) break;
+                    Buffer.BlockCopy(buf, 0, data, (int)(a + got), n);
+                    got += n;
+                    // Progress is the furthest any connection got in this piece, so a duplicate fetch never counts twice.
+                    for (long hv = Interlocked.Read(ref have[i]); got > hv; hv = Interlocked.Read(ref have[i]))
+                        if (Interlocked.CompareExchange(ref have[i], got, hv) == hv) { Interlocked.Add(ref Got, got - hv); break; }
+                    stall.CancelAfter(TimeSpan.FromSeconds(8)); // fine while bytes keep coming
+                }
+                if (a + got == b + 1)
+                {
+                    if (Interlocked.Exchange(ref done[i], 1) == 0 && Interlocked.Increment(ref finished) == pieces) all.Cancel();
+                    return true;
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            catch (HttpRequestException) { }
+            return false;
+        }
+
+        async Task Worker()
+        {
+            while (true)
+            {
+                int i = Interlocked.Increment(ref next) - 1;
+                if (i >= pieces)
+                {
+                    // Nothing new left: help with a piece another worker is still stuck on.
+                    int open = Array.FindIndex(done, d => Volatile.Read(ref d) == 0);
+                    if (open < 0) return;
+                    i = open;
+                }
+                for (int tries = 0; Volatile.Read(ref done[i]) == 0; tries++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (all.IsCancellationRequested) return;
+                    if (await One(i)) break;
+                    if (tries > 20) throw new Exception("download keeps failing");
+                }
+                double t = sw.Elapsed.TotalSeconds;
+                if (t - lastT > 0.5) { long g = Interlocked.Read(ref Got); Speed = (g - lastGot) / (t - lastT); lastGot = g; lastT = t; }
+            }
+        }
+
+        await Task.WhenAll(Enumerable.Range(0, Workers).Select(_ => Task.Run(Worker, ct)));
+        if (finished != pieces) throw new Exception("download incomplete");
+        Got = len;
+        return data;
+    }
+
+    /// <summary>Downloads the new exe (compressed when the release has it), verifies it and swaps it in. The new version runs on next start.</summary>
+    public static async Task Apply(Info info, CancellationToken ct = default)
     {
         if (!CanSelfUpdate || info.Url == null) throw new Exception("this build cannot update itself");
         string exe = Exe, tmp = exe + ".new", old = exe + ".old";
-        using (var h = Http())
         {
-            byte[] data = await h.GetByteArrayAsync(info.Url);
+            byte[] data;
+            if (info.GzUrl != null)
+            {
+                var packed = await Fetch(info.GzUrl, ct);
+                using var gz = new System.IO.Compression.GZipStream(new MemoryStream(packed), System.IO.Compression.CompressionMode.Decompress);
+                using var ms = new MemoryStream();
+                gz.CopyTo(ms);
+                data = ms.ToArray();
+            }
+            else data = await Fetch(info.Url, ct);
             if (data.Length < 1024 || data[0] != 'M' || data[1] != 'Z') throw new Exception("downloaded file is not an executable");
             if (info.Sha256 != null && !Convert.ToHexString(SHA256.HashData(data)).Equals(info.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new Exception("checksum mismatch");

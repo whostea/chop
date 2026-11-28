@@ -565,7 +565,15 @@ sealed partial class Stage
 
         DrawSide();
 
-        if (update != null)
+        if (downloading)
+        {
+            Anim.Busy = true;
+            var r = new SKRect(W - 336, updRect.Top, W - 16, updRect.Bottom);
+            ui.Card(r, 17);
+            DrawProgress("updpill", new SKRect(r.Left + 12, r.Bottom - 10, r.Right - 12, r.Bottom - 6));
+            ui.Text($"Chop {update?.Version}  ·  " + DownloadText(), r.Left + 14, r.Top + 13, 11, Th.Text);
+        }
+        else if (update != null)
         {
             string label = updateBusy ? updateStatus : updateReady ? "Restart to update" : "Update to " + update.Version;
             if (ui.Button("upd", updRect, label, false, true)) InstallUpdate();
@@ -901,13 +909,41 @@ sealed partial class Stage
         if (ai != cfg.AutoInstall) { cfg.AutoInstall = ai; dirty = true; }
         y += 46;
 
-        ui.Text($"Version {Updater.Current}" + (updateStatus != "" ? "  ·  " + updateStatus : ""), x0, y, 12, Th.Dim);
-        if (update != null && !updateBusy) { if (ui.Button("supd", new SKRect(right - 150, y - 15, right, y + 15), updateReady ? "restart to update" : "update now", false, true)) InstallUpdate(); }
+        if (downloading)
+        {
+            Anim.Busy = true;
+            ui.Text($"Downloading {update?.Version}  ·  " + DownloadText(), x0, y - 6, 12, Th.Text);
+            DrawProgress("updset", new SKRect(x0, y + 10, right, y + 16));
+        }
+        else ui.Text($"Version {Updater.Current}" + (updateStatus != "" ? "  ·  " + updateStatus : ""), x0, y, 12, Th.Dim);
+        if (downloading) { }
+        else if (update != null && !updateBusy) { if (ui.Button("supd", new SKRect(right - 150, y - 15, right, y + 15), updateReady ? "restart to update" : "update now", false, true)) InstallUpdate(); }
         else if (ui.Button("schk", new SKRect(right - 110, y - 15, right, y + 15), "check now", false, false, !updateBusy)) CheckUpdate(true);
 
         if (ui.Button("sdone", new SKRect(right - 96, card.Bottom - 54, right, card.Bottom - 22), "done", false, true)) settings = false;
         c.Restore();
         if (dirty) { cfg.Save(); SchedulePre(); }
+    }
+
+    /// <summary>Progress bar that eases towards the real value, with a sheen running along it.</summary>
+    void DrawProgress(string id, SKRect r)
+    {
+        float f = ui.Sp(id, 0, 200, 1).To(DownloadFrac, dt);
+        ui.Fill(r, r.Height / 2, Th.Ctl);
+        if (f <= 0.001f) return;
+        var fr = new SKRect(r.Left, r.Top, r.Left + Math.Max(r.Height, r.Width * f), r.Bottom);
+        ui.Glow(fr, r.Height / 2, 10, 0, Th.Accent.A(0.5f));
+        ui.Fill(fr, r.Height / 2, Th.Accent);
+        float sx = fr.Left + (time * 160) % (fr.Width + 80) - 40;
+        ui.C.Save();
+        using (var rr = new SKRoundRect(fr, r.Height / 2)) ui.C.ClipRoundRect(rr, SKClipOperation.Intersect, true);
+        using (var sh = SKShader.CreateLinearGradient(new SKPoint(sx - 40, 0), new SKPoint(sx + 40, 0), new[] { SKColors.Transparent, SKColors.White.WithAlpha(110), SKColors.Transparent }, SKShaderTileMode.Clamp))
+        {
+            paint.Shader = sh; paint.Style = SKPaintStyle.Fill;
+            ui.C.DrawRect(fr, paint);
+            paint.Shader = null;
+        }
+        ui.C.Restore();
     }
 
     static readonly (string keys, string what)[] HelpRows =
