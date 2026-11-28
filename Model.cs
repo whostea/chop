@@ -60,6 +60,13 @@ sealed class Node
         return a;
     }
 
+    /// <summary>Fresh view springs for a node coming back from an undo snapshot.</summary>
+    public void Revive()
+    {
+        Vx = new(0, 420, 0.82f); Vy = new(0, 420, 0.82f); Pop = new(1, 380, 0.6f); Lift = new(0, 500, 0.9f);
+        Sel = new(Selected ? 1 : 0, 600, 1f); Hot = new(0, 600, 1f); Live = new(0, 300, 1f);
+    }
+
     /// <summary>Frozen copy for the audio engine: structure and automation (copied, so edits never race the audio thread).</summary>
     public Node Freeze() { var n = (Node)MemberwiseClone(); n.Auto = CopyAuto(); return n; }
 
@@ -273,7 +280,20 @@ sealed class Project
     public double Cursor;             // playhead
     public int Revision;              // bumped on every change; used as a render cache key
 
-    public double ContentEnd => Nodes.Count == 0 ? 0 : Nodes.Max(n => n.End);
+    double endCache; int endRev = -1, endCount = -1;
+    public double ContentEnd
+    {
+        get
+        {
+            // Asked many times per frame; recomputed when the project changed.
+            if (endRev != Revision || endCount != Nodes.Count)
+            {
+                double e = 0; foreach (var n in Nodes) if (n.End > e) e = n.End;
+                endCache = e; endRev = Revision; endCount = Nodes.Count;
+            }
+            return endCache;
+        }
+    }
     public double End => double.IsNaN(EndMark) ? Math.Max(ContentEnd, Start) : Math.Max(EndMark, Start);
     public void Touch() => Revision++;
     public SpeedZone[] FrozenZones() => Zones.Where(z => z.Pts.Count > 0 && z.Len > 0).Select(z => z.Clone()).ToArray();
@@ -282,7 +302,8 @@ sealed class Project
     readonly Stack<State> undo = new(), redo = new();
     string lastTag; long lastPush;
 
-    State Snapshot() => new(Nodes.Select(n => n.Clone()).ToList(), Zones.Select(z => z.Clone()).ToList(), Media.Select(m => m.Clone()).ToList(),
+    // Snapshots share nothing mutable but skip the view springs; restored nodes get fresh ones.
+    State Snapshot() => new(Nodes.Select(n => n.Freeze()).ToList(), Zones.Select(z => z.Clone()).ToList(), Media.Select(m => m.Clone()).ToList(),
         Marks.Select(m => m.Clone()).ToList(), Comments.Select(c => c.Clone()).ToList(), Start, EndMark);
 
     /// <summary>Save state before a change. Pushes with the same tag within 0.7 s merge (slider drags).</summary>
@@ -302,7 +323,7 @@ sealed class Project
         if (from.Count == 0) return false;
         to.Push(Snapshot());
         var s = from.Pop();
-        foreach (var n in s.Nodes) { n.Placed = false; n.Pop.Snap(0.95f); n.Pop.T = 1; }
+        foreach (var n in s.Nodes) { n.Revive(); n.Placed = false; n.Pop.Snap(0.95f); n.Pop.T = 1; }
         Nodes = s.Nodes; Zones = s.Zones; Media = s.Media; Marks = s.Marks; Comments = s.Comments; Start = s.Start; EndMark = s.End;
         lastTag = null; Revision++;
         return true;

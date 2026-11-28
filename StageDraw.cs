@@ -45,16 +45,23 @@ sealed partial class Stage
 
     static float PanelH(object target) => target is SpeedZone ? 250 : 312;
 
-    /// <summary>The panel sits right under what it controls, as wide as it (at least 640 px), and follows it around.</summary>
+    // The panel is part of the graph: it hangs under its node in world space and zooms with the camera, within
+    // limits that keep it readable. It is drawn in its own units (1 unit = 1 px at scale ctxK) from origin ctxO.
+    float ctxK = 1; SKPoint ctxO;
+    SKRect ToLocal(SKRect r) => new((r.Left - ctxO.X) / ctxK, (r.Top - ctxO.Y) / ctxK, (r.Right - ctxO.X) / ctxK, (r.Bottom - ctxO.Y) / ctxK);
+    SKRect ToScreen(SKRect r) => new(ctxO.X + r.Left * ctxK, ctxO.Y + r.Top * ctxK, ctxO.X + r.Right * ctxK, ctxO.Y + r.Bottom * ctxK);
+
     SKRect PanelRect(object target, float a)
     {
         var r = target is Node n ? NodeRect(n) : target is SpeedZone q ? ZoneRect(q) : SKRect.Empty;
         if (r.IsEmpty) return SKRect.Empty;
-        float h = PanelH(target), w = Math.Clamp(r.Width, Math.Min(640, W - 24), W - 24);
-        float left = r.Width >= w ? Math.Clamp(r.Left, 12, W - 12 - w) : Math.Clamp(r.MidX - w / 2, 12, W - 12 - w);
-        if (r.Width > w) left = Math.Max(12, Math.Min(r.Left, W - 12 - w)); // a long node: span the screen
-        float top = Math.Clamp(r.Bottom + 10, RulerH + 8, Math.Max(RulerH + 8, H - DockSpace - h)) - 10 * (1 - a);
-        return new SKRect(left, top, left + w, top + h);
+        float k = (float)Math.Clamp(z, 0.45, 1.6);
+        float h = PanelH(target), w = Math.Max(r.Width / k, 640);
+        // As wide as the node (so its curves line up with it), centred under it when the node is shorter.
+        float left = r.Width / k >= 640 ? r.Left : r.MidX - w * k / 2;
+        float top = r.Bottom + (10 - 8 * (1 - a)) * k;
+        ctxK = k; ctxO = new SKPoint(left, top);
+        return new SKRect(left, top, left + w * k, top + h * k);
     }
 
     // ---------- background ----------
@@ -388,8 +395,15 @@ sealed partial class Stage
             Anim.Busy = true;
         }
         bool playing = Player.Playing;
+        double tA = X2T(-80), tB = X2T(W + 80), yA = Y2W(RulerH - 80), yB = Y2W(H + 80);
         foreach (var n in P.Nodes)
         {
+            if (n.End < tA || n.Pos > tB || n.Bottom < yA || n.Y > yB)
+            {
+                if (n.Vx.X != 0 || n.Vy.X != 0) { n.Vx.Snap(0); n.Vy.Snap(0); }
+                n.LastPos = n.Pos; n.LastY = n.Y; n.Placed = true;
+                continue;
+            }
             bool carried = (mode == Mode.Move && n.Selected) || (mode == Mode.CommentMove && origs.Any(o => o.n == n));
             bool dragging = carried || ((mode is Mode.TrimL or Mode.TrimR or Mode.NodeHeight) && n == grab);
             if (!n.Placed) { n.LastPos = n.Pos; n.LastY = n.Y; n.Placed = true; }
@@ -417,6 +431,8 @@ sealed partial class Stage
         var c = ui.C;
         var r = NodeRect(n);
         if (r.Right < -60 || r.Left > W + 60 || r.Bottom < RulerH - 60 || r.Top > H + 60) return;
+        // On screen: its waveform is wanted (a decode pass that keeps only peaks, cached on disk).
+        n.Clip.Need(Clip.Peaks, r.Width > 40 ? 1 : 2);
         float lift = n.Lift.X, sel = n.Sel.X, hot = n.Hot.X, live = n.Live.X;
         var col = NodeColor(n);
         float rad = Math.Min(11, Math.Min(r.Height / 5, r.Width / 2));
@@ -444,7 +460,7 @@ sealed partial class Stage
         float top = r.Top + hh + 3, bot = r.Bottom - 5;
         if (r.Width >= 5 && bot - top > 4)
         {
-            if (clip.Ready)
+            if (clip.HasPeaks || clip.Ready)
             {
                 using var path = WavePath(n, r, top, bot);
                 if (path != null)
@@ -461,9 +477,9 @@ sealed partial class Stage
                     }
                 }
             }
-            if (clip.Loading)
+            if (clip.Loading && clip.PeakFrames < clip.Frames)
             {
-                float xd = clip.Ready && clip.Rate > 0 ? r.Left + (float)((clip.Decoded / (double)clip.Rate - n.SrcStart) / n.Rate * pps) : r.Left;
+                float xd = clip.Rate > 0 ? r.Left + (float)((clip.PeakFrames / (double)clip.Rate - n.SrcStart) / n.Rate * pps) : r.Left;
                 xd = Math.Clamp(xd, r.Left, r.Right);
                 paint.Color = new SKColor(0, 0, 0, 70);
                 c.DrawRect(xd, top - 3, r.Right - xd, bot - top + 8, paint);
@@ -474,7 +490,7 @@ sealed partial class Stage
                 paint.Shader = null;
                 Anim.Busy = true;
             }
-            else if (!clip.Ready) ui.Text("can't decode", r.MidX, (top + bot) / 2, 11, Th.Dim, false, 0);
+            else if (clip.Error != null && !clip.HasPeaks) ui.Text("can't decode", r.MidX, (top + bot) / 2, 11, Th.Dim, false, 0);
 
             if (n.HasAuto && r.Width > 8)
             {
@@ -932,7 +948,7 @@ sealed partial class Stage
         if (hot && tip != null)
         {
             float ta = ui.Sp(id + "t", 0, 300, 1).To(1, dt);
-            tips.Add((tip, r, ta));
+            tips.Add((tip, inPanel ? ToScreen(r) : r, ta));
         }
         else ui.Sp(id + "t", 0, 300, 1).Snap(0);
         return click;
@@ -1168,12 +1184,34 @@ sealed partial class Stage
         float a = ctxA.X;
         if (a < 0.01f || ctxShown == null || ctxRect.IsEmpty) { ctxNameRect = SKRect.Empty; edPts = null; return; }
         var c = ui.C;
-        var r = ctxRect;
         bool was = ui.Enabled;
         ui.Enabled = was && ctx != null && a > 0.9f;
+        // Draw and hit-test in panel units: the canvas is scaled, the pointer is mapped back.
+        c.Save();
+        c.Translate(ctxO.X, ctxO.Y); c.Scale(ctxK);
+        float smx = mx, smy = my, sux = ui.Mx, suy = ui.My;
+        mx = ui.Mx = (smx - ctxO.X) / ctxK; my = ui.My = (smy - ctxO.Y) / ctxK;
+        inPanel = true;
+        try { DrawCtxLocal(a); }
+        finally
+        {
+            inPanel = false;
+            mx = smx; my = smy; ui.Mx = sux; ui.My = suy;
+            c.Restore();
+            ctxNameRect = ctxNameRect.IsEmpty ? ctxNameRect : ToScreen(ctxNameRect);
+            ui.Enabled = was;
+        }
+    }
+
+    bool inPanel;
+
+    void DrawCtxLocal(float a)
+    {
+        var c = ui.C;
+        var r = ToLocal(ctxRect);
         using var lp = new SKPaint { Color = SKColors.White.WithAlpha((byte)(255 * Math.Clamp(a, 0, 1))) };
         // A thin stem ties the panel to what it belongs to.
-        var anchor = ctxShown is Node an ? NodeRect(an) : ZoneRect((SpeedZone)ctxShown);
+        var anchor = ToLocal(ctxShown is Node an ? NodeRect(an) : ZoneRect((SpeedZone)ctxShown));
         float sx0 = Math.Clamp(anchor.MidX, r.Left + 30, r.Right - 30);
         if (r.Top > anchor.Bottom) ui.Line(sx0, anchor.Bottom, sx0, r.Top, (ctxShown is Node sn ? NodeColor(sn) : ZoneCol).A(0.6f * a), 1.5f);
         Glass(r, 20, a, (ctxShown is Node n0 ? NodeColor(n0) : ZoneCol).A(0.6f));
@@ -1259,7 +1297,7 @@ sealed partial class Stage
 
             // The editor runs along the node: the same time under the same x as the track above.
             var area = new SKRect(x - 4, y3 + 22, r.Right - 14, r.Bottom - 14);
-            var nr = NodeRect(n);
+            var nr = ToLocal(NodeRect(n));
             bool aligned = nr.Width >= 220;
             float u0 = aligned ? nr.Left : area.Left + 8, u1 = aligned ? nr.Right : area.Right - 8;
             int lane = edLane;
@@ -1279,20 +1317,19 @@ sealed partial class Stage
             string info = $"{lo:0.00}–{hi:0.00}×  ·  {Th.Time(q.T0, 1)} – {Th.Time(q.T1, 1)}  ·  plays {Th.Time(SpeedZone.PlayTime(new[] { q }, q.T0, q.T1), 2)} instead of {Th.Time(q.Len, 2)}";
             ui.Text(ui.Fit(info, bx - x - nw - 40, 11), x + 36 + nw, y1, 11, Th.Dim);
             var area = new SKRect(x - 4, y1 + 26, r.Right - 14, r.Bottom - 14);
-            var zr = ZoneRect(q);
+            var zr = ToLocal(ZoneRect(q));
             bool aligned = zr.Width >= 220;
             float u0 = aligned ? zr.Left : area.Left + 8, u1 = aligned ? zr.Right : area.Right - 8;
             CurveEditor("zed", area, u0, u1, q.Pts, () => q.Pts, SpeedZone.MinV, SpeedZone.MaxV, 0,
                 vv => Math.Pow(2, vv).ToString("0.00") + "×", ZoneCol, q.Len, q.T0, null, null);
         }
         c.Restore();
-        ui.Enabled = was;
     }
 
     /// <summary>The node's waveform, faint, behind its curve.</summary>
     void DrawEditorWave(Node n, SKRect area, float u0, float u1)
     {
-        if (!n.Clip.Ready) return;
+        if (!n.Clip.HasPeaks && !n.Clip.Ready) return;
         var fake = new SKRect(u0, area.Top, u1, area.Bottom);
         using var path = WavePath(n, fake, area.Top + 6, area.Bottom - 6, (u1 - u0) / Math.Max(1e-6, n.Len), area.Left, area.Right);
         if (path == null) return;
@@ -1623,7 +1660,7 @@ sealed partial class Stage
         ("drag a node", "move · Alt: leave a copy"),
         ("drag node edges", "trim · bottom edge: taller node, bigger waveform"),
         ("drag corner dots", "fade in / out"),
-        ("right click a node", "its panel underneath: speed, pitch, gain and curves for gain, pan, low-pass, high-pass"),
+        ("right click or double-click a node", "its panel underneath: speed, pitch, gain and curves for gain, pan, low-pass, high-pass"),
         ("in a curve", "click: add a point · drag it · drag the selected point's handles (Alt: break) · double-click: remove"),
         ("Z,  or drag the zone button", "speed zone: the project plays faster / slower there, pitch kept · right click: its curve"),
         ("magnet in the dock", "snapping on / off (Shift flips it while dragging)"),

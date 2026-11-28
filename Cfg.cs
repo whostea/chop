@@ -20,6 +20,8 @@ sealed class Cfg
     public bool AutoInstall { get; set; }
     /// <summary>Snapping to edges, markers and rows (Shift inverts it while dragging).</summary>
     public bool Snap { get; set; }
+    /// <summary>Budget for decoded audio on disk (%LOCALAPPDATA%\Chop\cache); waveform peaks are kept regardless.</summary>
+    public double CacheGb { get; set; } = 20;
 
     static readonly string File_ = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Chop", "settings.json");
     public static Cfg I = Load();

@@ -34,6 +34,7 @@ static class Program
             //   --updatetest report.txt     checks GitHub for a newer release and swaps this exe for it
             if (args.Length >= 3 && args[0] == "--selftest") return Tests.SelfTest(args[1], args[2..]);
             if (args.Length >= 3 && args[0] == "--shot") return Tests.Shot(args[1], args[2..]);
+            if (args.Length >= 3 && args[0] == "--stress") return Tests.Stress(args[1], args[2]);
             if (args.Length >= 3 && args[0] == "--fftbench") return Tests.FftBench(args[1], args[2..]);
             if (args.Length >= 2 && args[0] == "--updatetest") return Tests.UpdateTest(args[1]);
         }
@@ -419,7 +420,7 @@ static class Tests
         Cfg.ReadOnly = true;
         Cfg.I.ExportDir = outDir; Cfg.I.Format = "WAV"; Cfg.I.Normalize = false; Cfg.I.Loop = false; Cfg.I.MonitorDb = -60; Cfg.I.WavBits = 24;
         var sb = new StringBuilder();
-        void Line(string t) => sb.AppendLine(t);
+        void Line(string t) { sb.AppendLine(t); File.AppendAllText(Path.Combine(outDir, "selftest.live.txt"), t + Environment.NewLine); }
 
         // 1. Header probe against a full decode.
         foreach (string f in files)
@@ -428,7 +429,7 @@ static class Tests
             var meta = Probe.Read(f);
             double probeMs = sw.Elapsed.TotalMilliseconds;
             var c = Clip.Create(f);
-            c.LoadTask.Wait();
+            c.WaitPcm();
             Line($"{Path.GetFileName(f)}: header {meta?.Seconds:0.000} s in {probeMs:0.00} ms | decoded {c.Seconds:0.000} s, {c.Rate} Hz x{c.Channels} via {c.Decoder}, open {c.OpenMs:0} ms, all {c.DecodeMs:0} ms ({c.Seconds / (c.DecodeMs / 1000):0}x realtime) {c.Error}");
         }
 
@@ -596,7 +597,18 @@ static class Tests
             s.Mouse(surf.Canvas, W, H, InKind.Up, gx, ea.Bottom - 14);
             var ga = n0.Auto[Fx.Gain];
             Line($"node panel: u0 {eu0:0} vs node {s.ScreenX(n0.Pos):0}..{s.ScreenX(n0.End):0}; click low in the middle of the gain curve: points {ga?.Count}, value there {Fx.Format(Fx.Gain, n0.AutoAt(Fx.Gain, 0.5))}, at the ends {Fx.Format(Fx.Gain, n0.AutoAt(Fx.Gain, 0))}");
-            s.Press(Key.Escape);
+            s.Press(Key.Escape); Run(s, surf, 0.6);
+            // Double click on a node's body opens its panel and leaves the markers alone.
+            {
+                s.Press(Key.F); Run(s, surf, 1.2);
+                double ms0 = p.Start, me0 = p.EndMark;
+                float dx = s.ScreenX(n0.Pos + n0.Len * 0.5), dy = s.ScreenY(n0.Y + n0.Hgt * 0.7);
+                s.Mouse(surf.Canvas, W, H, InKind.Move, dx, dy);
+                s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy); s.Mouse(surf.Canvas, W, H, InKind.Up, dx, dy);
+                s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy, 0, 2); s.Mouse(surf.Canvas, W, H, InKind.Up, dx, dy, 0, 2);
+                Line($"double click on the node body: panel open {s.Ctx == n0}, markers unchanged {p.Start == ms0 && (p.EndMark == me0 || double.IsNaN(p.EndMark) && double.IsNaN(me0))}");
+                s.Press(Key.Escape);
+            }
             Line($"3 x undo: zones {p.Zones.Count}");
             s.Mouse(surf.Canvas, W, H, InKind.Move, 900, 880);
         }
@@ -632,7 +644,7 @@ static class Tests
             s.TogglePlay();
             Run(s, surf, 0.4);
             double a = p.Cursor; Run(s, surf, 1.5); double b = p.Cursor;
-            Line($"play [{be ?? "default"} -> {s.Player.Backend}]: advanced {b - a:0.00} s in 1.50 s");
+            Line($"play [{be ?? "default"} -> {s.Player.Backend}]: advanced {b - a:0.00} s in 1.50 s (playing {s.Player.Playing}, from {a - t0:0.00} s, range {p.Start - t0:0.00}..{p.End - t0:0.00})");
             s.TogglePlay();
         }
         s.Player.Prefer = null;
@@ -663,7 +675,7 @@ static class Tests
             for (int i = 0; i < d.Length; i++) d[i] = 0.5f * MathF.Sin(i * 2 * MathF.PI * 440 / 48000);
             w.WriteSamples(d, 0, d.Length);
         }
-        var c = Clip.Create(path); c.LoadTask.Wait();
+        var c = Clip.Create(path); c.WaitPcm();
         var pr = new Project { Rate = 48000 };
         var n = new Node { Clip = c, Pos = 0, Len = c.Seconds, Whole = true };
         pr.Nodes.Add(n);
@@ -698,7 +710,7 @@ static class Tests
     static string ZoneClicks(string outDir)
     {
         string path = Path.Combine(outDir, "sine.wav");
-        var c = Clip.Create(path); c.LoadTask.Wait();
+        var c = Clip.Create(path); c.WaitPcm();
         var pr = new Project { Rate = 48000 };
         pr.Nodes.Add(new Node { Clip = c, Pos = 0, Len = c.Seconds, Whole = true });
         var z = new SpeedZone { T0 = 0.5, T1 = 2.5 };
@@ -718,6 +730,64 @@ static class Tests
     }
 
     /// <summary>Background visualiser cost on its own (CPU raster, 1920x1080), plus one frame of it as an image.</summary>
+/// <summary>
+    /// Thousands of files at once: drop a whole folder, frame it, keep drawing while the waveforms come in, then
+    /// play somewhere in the middle. Reports frame times, memory and decode progress.
+    /// </summary>
+    public static int Stress(string report, string folder)
+    {
+        Cfg.ReadOnly = true;
+        var sb = new StringBuilder();
+        var proc = Process.GetCurrentProcess();
+        string Mem() { proc.Refresh(); return $"private {proc.PrivateMemorySize64 >> 20} MB, working set {proc.WorkingSet64 >> 20} MB, managed {GC.GetTotalMemory(false) >> 20} MB"; }
+        var exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac" };
+        var files = Directory.GetFiles(folder).Where(f => exts.Contains(Path.GetExtension(f))).ToArray();
+        sb.AppendLine($"{files.Length} files, {files.Sum(f => new FileInfo(f).Length) >> 20} MB · start: {Mem()}");
+        using var surf = SKSurface.Create(new SKImageInfo(W, H));
+        var s = new Stage { Host = new NoHost(), TestMode = true };
+        s.Player.Prefer = "none";
+        s.Frame(surf.Canvas, W, H, null, surf);
+        var sw = Stopwatch.StartNew();
+        s.DropFiles(files, 300, 300, false); // a row, as a plain drop lands
+        sb.AppendLine($"drop: {sw.ElapsedMilliseconds} ms for {s.P.Nodes.Count} nodes · {Mem()}");
+        s.Press(Key.F);
+        var times = new List<double>();
+        var total = Stopwatch.StartNew();
+        double next = 2;
+        while (total.Elapsed.TotalSeconds < 40)
+        {
+            var f = Stopwatch.StartNew();
+            s.Frame(surf.Canvas, W, H, null, surf);
+            times.Add(f.Elapsed.TotalMilliseconds);
+            if (total.Elapsed.TotalSeconds >= next)
+            {
+                int peaks = s.P.Nodes.Count(n => n.Clip.HasPeaks && !n.Clip.Loading);
+                sb.AppendLine($"{total.Elapsed.TotalSeconds:0}s: waveforms {peaks}/{s.P.Nodes.Count}, decoding {Jobs.Busy}+{Jobs.Queued} queued, frame median {Pct(times, 0.5):0.00} ms p95 {Pct(times, 0.95):0.00} · {Mem()}");
+                times.Clear(); next += 4;
+                if (s.Idle) break;
+            }
+            Thread.Sleep(1);
+        }
+        var done = s.P.Nodes.Select(n => n.Clip).Distinct().Where(c => c.HasPeaks && !c.Loading && c.DecodeMs > 0).ToList();
+        foreach (var g in done.GroupBy(c => c.Decoder))
+            sb.AppendLine($"decoder {g.Key}: {g.Count()} files, avg {g.Average(c => c.Seconds):0} s of audio in {g.Average(c => c.DecodeMs):0} ms ({g.Sum(c => c.Seconds) / (g.Sum(c => c.DecodeMs) / 1000):0}x realtime per worker), open {g.Average(c => c.OpenMs):0} ms");
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 90)) File.WriteAllBytes(report + ".png", data.ToArray());
+        // Play from the middle of the row.
+        double mid = s.P.ContentEnd / 2;
+        s.P.Cursor = mid; s.TogglePlay();
+        times.Clear();
+        var pw = Stopwatch.StartNew(); double c0 = s.P.Cursor;
+        while (pw.Elapsed.TotalSeconds < 6) { var f = Stopwatch.StartNew(); s.Frame(surf.Canvas, W, H, null, surf); times.Add(f.Elapsed.TotalMilliseconds); Thread.Sleep(2); }
+        sb.AppendLine($"playing from {Th.Time(mid, 0)} of {Th.Time(s.P.ContentEnd, 0)} for 6 s: playhead advanced {s.P.Cursor - c0:0.00} s, frame median {Pct(times, 0.5):0.00} ms p95 {Pct(times, 0.95):0.00} · {Mem()}");
+        s.TogglePlay();
+        long cache = Directory.Exists(AudioCache.Dir) ? new DirectoryInfo(AudioCache.Dir).GetFiles().Sum(f => f.Length) : 0;
+        sb.AppendLine($"cache on disk: {cache >> 20} MB in {AudioCache.Dir}");
+        File.WriteAllText(report, sb.ToString());
+        return 0;
+    }
+
+    static double Pct(List<double> v, double q) { if (v.Count == 0) return 0; var a = v.ToArray(); Array.Sort(a); return a[(int)(q * (a.Length - 1))]; }
+
     public static int FftBench(string png, string[] files)
     {
         Cfg.ReadOnly = true;

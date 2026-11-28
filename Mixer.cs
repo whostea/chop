@@ -111,13 +111,32 @@ sealed class Mixer : ISampleProvider
     public Mixer(int rate) { this.rate = rate; ramp = Math.Max(32, rate / 125); WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(rate, 2); }
 
     /// <summary>Take a snapshot of the project structure; voices that are still valid keep playing untouched.</summary>
+    readonly Dictionary<Node, Node> frozen = new();
+
+    static bool SameShape(Node a, Node f)
+    {
+        if (a.Clip != f.Clip || a.Pos != f.Pos || a.Len != f.Len || a.SrcStart != f.SrcStart || a.Rate != f.Rate || a.KeepPitch != f.KeepPitch
+            || a.Semis != f.Semis || a.FadeIn != f.FadeIn || a.FadeOut != f.FadeOut) return false;
+        for (int i = 0; i < Fx.Count; i++) if ((a.Auto[i]?.Count ?? 0) != 0 || (f.Auto[i]?.Count ?? 0) != 0) return false; // curves: always fresh
+        return true;
+    }
+
     public void Load(Project p)
     {
-        var list = new List<(Node, Node)>();
+        // Frozen copies of unchanged nodes are reused, so a project with thousands of nodes reloads cheaply.
+        var list = new List<(Node, Node)>(p.Nodes.Count);
+        var next = new Dictionary<Node, Node>(p.Nodes.Count);
         foreach (var n in p.Nodes)
-            if (n.Clip.Ready) list.Add((n, n.Freeze()));
+        {
+            if (!n.Clip.Ready) continue;
+            var f = frozen.TryGetValue(n, out var o) && SameShape(n, o) ? o : n.Freeze();
+            next[n] = f;
+            list.Add((n, f));
+        }
+        list.Sort((a, b) => a.Item2.Pos.CompareTo(b.Item2.Pos));
         lock (sync)
         {
+            frozen.Clear(); foreach (var kv in next) frozen[kv.Key] = kv.Value;
             proj = p; snaps = list.ToArray();
             Rebuild(cur, true);
         }
@@ -155,13 +174,20 @@ sealed class Mixer : ISampleProvider
         return v.Started && itemStart <= cur && Math.Abs((o.Pos - o.SrcStart / o.Rate) - (f.Pos - f.SrcStart / f.Rate)) < 1e-7;
     }
 
+    /// <summary>Voices exist only for nodes that start within this much of the playhead; the rest wait their turn.</summary>
+    long Look => rate * 2L;
+    int nextSnap;
+
     void Rebuild(long frame, bool reuse)
     {
         long was = cur;
         old.Clear(); old.AddRange(voices); voices.Clear();
-        foreach (var (live, f) in snaps)
+        nextSnap = snaps.Length;
+        for (int si = 0; si < snaps.Length; si++)
         {
+            var (live, f) = snaps[si];
             long itemStart = (long)Math.Round(f.Pos * rate), itemEnd = (long)Math.Round((f.Pos + f.Len) * rate);
+            if (itemStart >= frame + Look) { nextSnap = si; break; }
             if (itemEnd <= frame) continue;
             Voice v = null;
             if (reuse)
@@ -203,7 +229,7 @@ sealed class Mixer : ISampleProvider
             int eff = (int)Math.Round(cr * s.Rate);
             if (eff != rate) c = new WdlResamplingSampleProvider(new RateOverride(c, eff), rate);
         }
-        if (s.Clip.Channels == 1) c = new Stereo(c);
+        if (c.WaveFormat.Channels == 1) c = new Stereo(c);
         return c;
     }
 
@@ -258,6 +284,21 @@ sealed class Mixer : ISampleProvider
 
     void MixBlock(Span<float> o, int n, ref float pl, ref float pr)
     {
+        // Finished voices leave; nodes coming up within the look-ahead get theirs.
+        for (int i = voices.Count - 1; i >= 0; i--) if (voices[i].End <= cur) voices.RemoveAt(i);
+        while (nextSnap < snaps.Length)
+        {
+            var (live, f) = snaps[nextSnap];
+            long itemStart = (long)Math.Round(f.Pos * rate), itemEnd = (long)Math.Round((f.Pos + f.Len) * rate);
+            if (itemStart >= cur + n + Look) break;
+            nextSnap++;
+            if (itemEnd <= cur) continue;
+            long vStart = Math.Max(cur, itemStart);
+            var v = new Voice { Live = live, F = f, Start = vStart, End = itemEnd, ItemStart = itemStart, Chain = MakeChain(f, (vStart - itemStart) / (double)rate) };
+            if (!Offline && vStart > itemStart) v.Ramp = v.RampLeft = ramp;
+            Built++;
+            voices.Add(v);
+        }
         active.Clear();
         foreach (var v in voices)
         {

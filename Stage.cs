@@ -102,8 +102,6 @@ sealed partial class Stage
 
     // files
     readonly List<(Clip c, double t, float y)> pending = new();
-    readonly List<Clip> loading = new();
-    readonly HashSet<Clip> seenReady = new();
     readonly List<(Node n, float age)> ghosts = new();   // deleted nodes fading out
     string[] dragFiles; readonly List<(string name, double sec)> dragMeta = new(); float dragX, dragY; readonly Spring dragA = new(0, 400, 1);
 
@@ -159,7 +157,7 @@ sealed partial class Stage
             Editing = edit != null;
             if (edit != null) Anim.Busy = true; // the caret blinks
             frameSurf = null;
-            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || loading.Count > 0 || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None
+            return Anim.Busy || queue.Count > 0 || Player.Playing || fft.Active || !Jobs.Idle || pending.Count > 0 || toasts.Count > 0 || mode != Mode.None
                 || P.Media.Any(m => m.Asset.Animated);
         }
     }
@@ -213,8 +211,12 @@ sealed partial class Stage
         dragFiles = e.Files;
         dragMeta.Clear();
         // Header-only probe: the preview already shows real lengths while the files are still in the air.
-        foreach (string f in e.Files)
-            dragMeta.Add((Path.GetFileName(f), MediaAsset.IsMedia(f) ? -1 : Probe.Read(f)?.Seconds ?? 0));
+        // Only the first files get a preview card (probed in parallel); the rest are counted.
+        var head = e.Files.Take(48).ToArray();
+        var secs = new double[head.Length];
+        Parallel.For(0, head.Length, i => secs[i] = MediaAsset.IsMedia(head[i]) ? -1 : Probe.Read(head[i])?.Seconds ?? 0);
+        for (int i = 0; i < head.Length; i++) dragMeta.Add((Path.GetFileName(head[i]), secs[i]));
+        if (e.Files.Length > head.Length) dragMeta.Add(($"+ {e.Files.Length - head.Length} more files", 0));
     }
 
     /// <summary>Files land in a row one after another; with Shift they stack into a column and play together.</summary>
@@ -227,6 +229,10 @@ sealed partial class Stage
         double t = first && !TestMode ? 0 : Math.Max(0, Snap(X2T(x), null));
         float wy = (float)(Math.Round((Y2W(Math.Max(y, RulerH)) - Node.H / 2) / RowSnap) * RowSnap);
         if (first && !TestMode) wy = 0;
+        // Headers of every audio file at once, in parallel: nothing is decoded here.
+        var audio = files.Where(f => !MediaAsset.IsMedia(f)).ToArray();
+        var clips = Clip.CreateMany(audio);
+        int ci = 0;
         foreach (string f in files)
         {
             if (MediaAsset.IsMedia(f))
@@ -235,8 +241,9 @@ sealed partial class Stage
                 if (column) wy += m.Hw + 12; else t += m.Wt;
                 continue;
             }
-            var c = Clip.Create(f);
-            loading.Add(c);
+            var c = clips[ci++];
+            // The project runs at the rate of its first clip, so a plain cut stays bit-exact.
+            if (P.Nodes.Count == 0 && c.Rate > 0) P.Rate = c.Rate;
             if (c.Seconds > 0)
             {
                 AddNode(c, t, wy);
@@ -244,7 +251,8 @@ sealed partial class Stage
             }
             else
             {
-                pending.Add((c, t, wy)); // unknown container: placed as soon as the decoder reports a length
+                pending.Add((c, t, wy)); // unknown container: placed as soon as a decode pass knows the length
+                c.Need(Clip.Peaks, 1);
                 if (column) wy += Node.H + 12;
             }
         }
@@ -274,35 +282,49 @@ sealed partial class Stage
 
     static double Aspect(MediaAsset a) => a.Width > 0 && a.Height > 0 ? a.Width / (double)a.Height : 16 / 9.0;
 
+    int clipEpoch = -1; double prefetchAt;
+
     void UpdateFiles()
     {
         for (int i = pending.Count - 1; i >= 0; i--)
         {
             var (c, t, y) = pending[i];
-            if (c.Ready && c.Seconds > 0) { AddNode(c, t, y); pending.RemoveAt(i); Changed(true); }
-            else if (!c.Loading) { pending.RemoveAt(i); }
-        }
-        foreach (var c in loading.ToList())
-        {
-            if (c.Ready && seenReady.Add(c))
-            {
-                // The project runs at the rate of its first clip, so a plain cut stays bit-exact.
-                if (seenReady.Count == 1) P.Rate = c.Rate;
-                Player.Reload(P);
-                P.Touch();
-            }
             if (c.Loading) continue;
-            loading.Remove(c);
-            if (!c.Ready)
+            pending.RemoveAt(i);
+            if (c.Error == null && c.Seconds > 0) { if (P.Nodes.Count == 0 && c.Rate > 0) P.Rate = c.Rate; AddNode(c, t, y); Changed(true); }
+            else Toast($"can't open {c.Name}: {c.Error ?? "no audio"}");
+        }
+        // Some clip gained samples, finished or failed: refit, drop the broken ones, hand the mixer the new state.
+        int ep = Volatile.Read(ref Clip.Epoch);
+        if (ep != clipEpoch)
+        {
+            clipEpoch = ep;
+            HashSet<Clip> bad = null;
+            foreach (var n in P.Nodes)
             {
-                Toast($"can't open {c.Name}: {c.Error}");
-                P.Nodes.RemoveAll(n => n.Clip == c);
+                var c = n.Clip;
+                if (c.Error != null && !c.Ready && !c.HasPeaks) (bad ??= new()).Add(c);
+                else if (!c.Loading && (c.PcmComplete || c.HasPeaks)) n.FitLen(); // header lengths can be estimates
             }
-            else
-                foreach (var n in P.Nodes.Where(n => n.Clip == c)) n.FitLen(); // header length was an estimate for some formats
+            if (bad != null)
+            {
+                foreach (var c in bad) Toast($"can't open {c.Name}: {c.Error}");
+                P.Nodes.RemoveAll(n => bad.Contains(n.Clip));
+            }
             Changed(true);
         }
-        if (loading.Count > 0) Anim.Busy = true;
+        // Samples for what is about to play: a window around the playhead (and the loop start), most urgent first.
+        if (time - prefetchAt > 0.1)
+        {
+            prefetchAt = time;
+            double a = P.Cursor - 1, b = P.Cursor + (Player.Playing ? 20 : 8);
+            foreach (var n in P.Nodes)
+                if (n.End > a && n.Pos < b) n.Clip.Need(Clip.Pcm | Clip.Peaks, 0);
+            if (loop && Player.Playing)
+                foreach (var n in P.Nodes)
+                    if (n.End > P.Start && n.Pos < P.Start + 8) n.Clip.Need(Clip.Pcm | Clip.Peaks, 0);
+        }
+        if (!Jobs.Idle) Anim.Busy = true;
 
         // Media: apply the real aspect ratio once known; pause decoders of media that left the canvas (undo, delete).
         foreach (var m in P.Media)
@@ -654,6 +676,7 @@ sealed partial class Stage
         if (b - a < 0.01) return;
         if (from < a - 1e-6 || from >= b - 0.01) from = a;
         playFrom = from;
+        foreach (var n in P.Nodes) if (n.End > from && n.Pos < from + 20) n.Clip.Need(Clip.Pcm | Clip.Peaks, 0);
         CancelPre(); // a background render would fight the audio thread for the CPU
         Player.SetMonitor(Db.Gain(Cfg.I.MonitorDb));
         Player.Play(P, from, b, loop ? a : -1, loop ? b : -1);
@@ -1100,14 +1123,24 @@ sealed partial class Stage
         edIdx = -1;
         if (target is SpeedZone) edLane = SpeedLane;
         else if (edLane == SpeedLane) edLane = Fx.Gain;
-        // The panel hangs under what it controls: if it would run under the dock, glide the canvas up.
-        var r = target is Node tn ? NodeRect(tn) : target is SpeedZone tz ? ZoneRect(tz) : SKRect.Empty;
-        float limit = H - DockSpace - PanelH(target) - 14;
-        if (!r.IsEmpty && r.Bottom > limit)
-        {
-            float shiftPx = Math.Min(r.Bottom - limit, Math.Max(0, r.Top - (RulerH + 20)));
-            if (shiftPx > 1) { flyT = camT; flyY = camY + shiftPx / z; tgtZ = z; fly = true; }
-        }
+        RevealCtx(target);
+    }
+
+    /// <summary>
+    /// The panel lives on the graph, so near the bottom it can end up under the dock: lift the view just enough to
+    /// show it whole, without zooming and without pushing what it belongs to above the ruler.
+    /// </summary>
+    void RevealCtx(object target)
+    {
+        if (W <= 0 || dockRect.IsEmpty) return;
+        var pr = PanelRect(target, 1);
+        if (pr.IsEmpty) return;
+        var anchor = target is Node n ? NodeRect(n) : ZoneRect((SpeedZone)target);
+        float over = pr.Bottom - (dockRect.Top - 12);
+        float room = anchor.Top - (RulerH + 24);
+        float lift = Math.Min(over, room);
+        if (lift <= 1) return;
+        tgtZ = z; flyT = camT; flyY = camY + lift / z; fly = true;
     }
 
     void SwitchCtx(object target)
@@ -1198,9 +1231,9 @@ sealed partial class Stage
         if (ui.Double && zone == Mode.Move)
         {
             if (header) { foreach (var s in P.Nodes) s.Selected = s == n; ctx = n; BeginEdit(n, n.Name); return; }
-            // Double click on the body: put the markers around this node.
-            P.Push(); P.Start = n.Pos; P.EndMark = n.End; Changed(false);
-            Toast("markers set to this node");
+            // Double click on the body opens its panel, like a zone's; it never touches the markers.
+            foreach (var s in P.Nodes) s.Selected = s == n;
+            OpenCtx(n);
             return;
         }
         if (ctrl || shift) { n.Selected = !n.Selected; if (!n.Selected) return; }
@@ -1315,7 +1348,7 @@ sealed partial class Stage
         if (pre != null && preKey == key) return;
         if (lastPath != null && lastKey == key && File.Exists(lastPath)) return;
         CancelPre();
-        if (!force && (loading.Count > 0 || key.B - key.A > 900)) return; // still decoding / huge ranges render on demand
+        if (!force && (key.B - key.A > 900 || !RangeReady(key.A, key.B))) return; // still decoding / huge ranges render on demand
         preCts = new CancellationTokenSource();
         var ct = preCts.Token;
         Directory.CreateDirectory(tmpDir);
@@ -1323,6 +1356,12 @@ sealed partial class Stage
         var job = Export.Prepare(P, key.A, key.B, key.Norm);
         preKey = key;
         pre = Task.Run(() => (tmp, job(tmp, ct)));
+    }
+
+    bool RangeReady(double a, double b)
+    {
+        foreach (var n in P.Nodes) if (n.End > a && n.Pos < b && !n.Clip.PcmComplete) return false;
+        return true;
     }
 
     string ExportName()
@@ -1349,7 +1388,11 @@ sealed partial class Stage
         if (P.Nodes.Count == 0) return null;
         try
         {
-            foreach (var c in loading.ToList()) c.LoadTask.Wait();
+            // Everything in range gets decoded (most urgent first) and waited for.
+            var need = P.Nodes.Where(n => n.End > P.Start && n.Pos < P.End).Select(n => n.Clip).Distinct().ToList();
+            foreach (var c in need) c.Need(Clip.Pcm | Clip.Peaks, 0);
+            foreach (var c in need) c.WaitPcm();
+            Player.Reload(P);
             UpdateFiles();
             var key = CurKey;
             if (key.B - key.A < 0.005) return null;
@@ -1475,7 +1518,7 @@ sealed partial class Stage
 
     // ---------- test hooks ----------
 
-    public bool Idle => loading.Count == 0 && pending.Count == 0 && P.Media.All(m => !m.Asset.Loading);
+    public bool Idle => pending.Count == 0 && Jobs.Idle && P.Media.All(m => !m.Asset.Loading);
     /// <summary>Times the background visualiser alone: n updates + draws onto c (w x h). Returns ms per frame.</summary>
     public double BenchFft(SKCanvas c, float w, float h, int n)
     {
@@ -1498,7 +1541,7 @@ sealed partial class Stage
     public void OpenVolume(bool on) => volOpen = on;
     public object Ctx => ctx;
     /// <summary>The open panel's curve editor: its area and the screen x of u = 0 and u = 1.</summary>
-    public (SKRect area, float u0, float u1) Editor => (edArea, edU0, edU1);
+    public (SKRect area, float u0, float u1) Editor => (ToScreen(edArea), ctxO.X + edU0 * ctxK, ctxO.X + edU1 * ctxK);
     public void SetLane(int lane) { edLane = lane; edIdx = -1; }
     public void AddMediaAt(string path, double t, float wy) => AddMedia(path, t, wy);
     /// <summary>Shows the download UI with made-up numbers (screenshots only).</summary>
@@ -1556,11 +1599,8 @@ sealed partial class Stage
         if (P.Nodes.Count > 0)
         {
             t += $" — {P.Nodes.Count} node{(P.Nodes.Count == 1 ? "" : "s")} · {Th.Time(ResultLen, 2)} · {P.Rate} Hz";
-            if (loading.Count > 0)
-            {
-                double dec = loading.Sum(c => c.Rate > 0 ? c.Decoded / (double)c.Rate : 0), tot = Math.Max(0.001, loading.Sum(c => c.Seconds));
-                t += $" · loading {Math.Min(99, (int)(dec * 100 / tot))}%";
-            }
+            int busy = Jobs.Busy + Jobs.Queued;
+            if (busy > 0) t += $" · decoding {busy}";
         }
         if (t != title) { title = t; Host?.Title(t); }
     }

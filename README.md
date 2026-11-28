@@ -9,6 +9,7 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 - **Canvas, not tracks.** Navigate it like a node graph: one zoom for both axes at the cursor, right-drag pans (with inertia), `F` frames everything. Pull a node's bottom edge to make it taller and see more of its waveform. Nodes snap to each other, to the markers and to the playhead.
 - **Start and end markers.** The playhead runs from `START` to `END`; that stretch is also what gets exported. Drag the flags on the ruler, or press `[` and `]` at the playhead.
 - **Lengths before decoding.** The duration is read from the file header in well under a millisecond (WAV, AIFF, FLAC, MP3, Ogg Vorbis/Opus, MP4/M4A), so a dragged file already shows its real size while it is still in the air. Decoding then streams in behind it and the node is playable right away.
+- **Thousands of files, little RAM.** Samples live on disk, not in memory: WAV is read in place, everything else is decoded once into a cache file (`%LOCALAPPDATA%\Chop\cache`, 20 GB by default, oldest files go first) that is memory-mapped, so the OS pages it in and out as needed. Waveforms come from small peak files and are decoded only for what is on screen, nearest first, on all cores at the lowest priority; playback and export ask for exactly the range they need and jump the queue. A drop of ~1000 long MP3s (16 GB) stays around 300 MB of private memory with frames at ~4 ms.
 - **Fast mixer.** Playback and export share one engine; an export of a few minutes takes tens of milliseconds (hundreds of times faster than realtime), voices render in parallel, and the current range is pre-rendered in the background so dragging it out is instant.
 - **Per-node speed 0.5× – 2×.** `keep pitch` off is classic nightcore (pitch follows speed); on keeps the pitch (time-stretch). Plus pitch shift ±12 semitones, gain, mute, fades, trim, split, duplicate, rename. Full undo/redo.
 - **Speed zones.** Press `Z` for a zone node: between its edges the whole project plays faster or slower along a Bézier curve you draw inside it (0.5× – 2×), with the pitch kept. The tracks themselves never stretch; the playhead just runs through that stretch of time at the curve's speed, and the export follows it.
@@ -30,14 +31,14 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Add audio, images, video | drop files on the canvas (hold `Shift` to stack them as a column), or `Ctrl+O` |
 | Pan / zoom | right or middle drag / wheel (both axes, at the cursor). `Shift`+wheel: scroll time, `Ctrl`/`Alt`+wheel: scroll up and down |
 | Node height | drag a node's bottom edge |
-| Controls and curves of a node or zone | right-click it (without dragging): the panel opens under it. Pick gain / pan / low-pass / high-pass; click in the curve to add a point, drag points and the selected point's handles (`Alt` breaks the tangent), double-click a point to remove it. `Esc` closes |
+| Controls and curves of a node or zone | right-click it (without dragging) or double-click its body: the panel opens under it. Pick gain / pan / low-pass / high-pass; click in the curve to add a point, drag points and the selected point's handles (`Alt` breaks the tangent), double-click a point to remove it. `Esc` closes |
 | Snapping | the magnet in the dock (off by default); `Shift` flips it while dragging |
 | Frame everything / the selection | `F` |
 | Move a node | drag it. `Alt`: leave a copy behind |
 | Trim / fade | drag a node's edge / the dots in its top corners |
 | Select | click, `Ctrl`/`Shift`+click, or drag a box on empty space |
 | Playhead | click empty space or the ruler; drag on the ruler to scrub |
-| Start / end | drag the `START` / `END` flags, or `[` / `]` (also `I` / `O`) at the playhead. Double-click a flag to reset it, double-click a node's body to put the markers around it |
+| Start / end | drag the `START` / `END` flags, or `[` / `]` (also `I` / `O`) at the playhead. Double-click a flag to reset it |
 | Play / stop, loop | `Space`, `L` |
 | Cut a node | `S` cuts the node under the mouse where the mouse is (no node under it: at the playhead) |
 | Delete, duplicate | `Del`, `Ctrl+D` |
@@ -76,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 produces `dist\Chop.exe` and `dist\ChopSetup.exe`. The version lives in `Directory.Build.props`; a release is a GitHub release tagged `vX.Y.Z` with both files attached (the updater looks for the asset named `Chop.exe`).
 
-Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing with a simulated mouse, speed zones, click-free live edits, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image).
+Headless checks, no window and no sound: `Chop.exe --selftest outDir file...` (header probe vs. decode, editing with a simulated mouse, speed zones, click-free live edits, export, muted playback on every backend) and `Chop.exe --shot out.png file...` (renders the UI into an image). `Chop.exe --stress report.txt folder` drops every audio file of a folder and reports memory, frame times, how fast waveforms fill in and playback from the middle.
 
 ## Credits
 
