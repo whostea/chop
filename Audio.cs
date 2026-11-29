@@ -199,6 +199,8 @@ sealed class Clip
     public long Frames;                       // estimate until a full pass has run, then exact
     public double Seconds;
     public string Error, Decoder;
+    /// <summary>The file is not on disk (a project opened elsewhere, a deleted or moved file): its nodes stay, silent.</summary>
+    public bool Missing;
     public double OpenMs, DecodeMs;
 
     /// <summary>Samples, readable up to Decoded (null until a decode has started or a WAV was mapped).</summary>
@@ -234,6 +236,7 @@ sealed class Clip
         try { key = AudioCache.Key(full); } catch { key = null; }
         lock (registry)
             if (key != null && registry.TryGetValue(full, out var known) && known.key == key) return known;
+        if (!File.Exists(full)) return new Clip(full, null) { Missing = true, Error = "file not found" };
         var meta = Probe.Read(full);
         var c = new Clip(full, key) { Seconds = meta?.Seconds ?? 0, Rate = meta?.Rate ?? 0, Channels = Math.Min(2, meta?.Channels ?? 0) };
         if (c.Rate > 0) c.Frames = (long)(c.Seconds * c.Rate);

@@ -46,6 +46,7 @@ static class Program
             return 1;
         }
         Updater.Cleanup();
+        Updater.RegisterProjectType();
         if (Environment.GetEnvironmentVariable("CHOP_FFT") is string fv) { Cfg.ReadOnly = true; Cfg.I.BackgroundFft = fv == "1"; } // profiling
         StartFiles = args.Where(File.Exists).ToArray();
         AppBuilder.Configure<App>()
@@ -92,7 +93,7 @@ sealed class MainWindow : Window
         var surface = new Surface(this);
         Content = surface;
         Opened += (_, _) => surface.Start();
-        Closed += (_, _) => surface.Stage.Player.Dispose();
+        Closed += (_, _) => { lock (surface.Stage.Sync) surface.Stage.SaveSession(); surface.Stage.Player.Dispose(); };
     }
 }
 
@@ -156,6 +157,9 @@ sealed class Surface : Control, IHost
     public void Start()
     {
         Focus();
+        // The canvas of the last run comes back, unless Chop was started to open a project.
+        Stage.AutoSave = true;
+        if (!Program.StartFiles.Any(ProjectFile.Is)) lock (Stage.Sync) Stage.RestoreSession();
         if (Program.StartFiles.Length > 0)
             Stage.Push(new In { Kind = InKind.Drop, X = 520, Y = 240, Files = Program.StartFiles });
         if (Cfg.I.CheckUpdates) lock (Stage.Sync) Stage.CheckUpdate(false);
@@ -377,7 +381,7 @@ sealed class Surface : Control, IHost
 
     public void PickFiles(Action<string[]> done) => Ui(async () =>
     {
-        var r = await window.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Add audio, images or video", AllowMultiple = true });
+        var r = await window.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Add audio, images or video, or open a .chop project", AllowMultiple = true });
         var f = r.Select(x => x.TryGetLocalPath()).Where(x => x != null).ToArray();
         if (f.Length > 0) done(f);
     });
@@ -433,6 +437,92 @@ static class Tests
     {
         using var r = new NAudio.Wave.WaveFileReader(f);
         return $"{Path.GetFileName(f)} = {r.TotalTime.TotalSeconds:0.000} s";
+    }
+
+    /// <summary>Everything the canvas holds, as one comparable line.</summary>
+    static string Sig(Project p)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var sb = new StringBuilder();
+        foreach (var n in p.Nodes)
+            sb.Append(string.Format(inv, "[{0}|{1}|{2:0.######}|{3:0.######}|{4:0.######}|{5:0.###}|{6:0.##}|{7}|{8}|{9:0.###}|{10}|{11}|{12}]",
+                Path.GetFileName(n.Clip.Path), n.Label, n.Pos, n.Len, n.SrcStart, n.Y, n.Hgt, n.Rate, n.Semis, n.GainDb, n.Mute, n.KeepPitch,
+                string.Join(",", n.Auto.Select(a => a == null ? "-" : string.Join(";", a.Select(q => q.U.ToString("0.####", inv) + ":" + q.V.ToString("0.####", inv)))))));
+        foreach (var q in p.Zones) sb.Append(string.Format(inv, "Z[{0:0.###}..{1:0.###} {2}]", q.T0, q.T1, string.Join(";", q.Pts.Select(x => x.U.ToString("0.###", inv) + ":" + x.V.ToString("0.###", inv)))));
+        foreach (var m in p.Marks) sb.Append(string.Format(inv, "M[{0:0.###} {1}]", m.T, m.Text));
+        foreach (var c in p.Comments) sb.Append(string.Format(inv, "C[{0:0.###} {1}]", c.T0, c.Text));
+        sb.Append(string.Format(inv, "S{0:0.###} E{1:0.###} R{2}", p.Start, p.End, p.Rate));
+        return sb.ToString();
+    }
+
+    static void ProjectTest(Stage s, string[] files, string outDir, SKSurface surf, Action<string> Line)
+    {
+        var p = s.P;
+        // Give it something of everything: an automation curve, a mark, a comment, a custom range.
+        p.Nodes[0].Auto[Fx.Pan] = new List<ZPt> { new(0, -1), new(1, 1) }; Bez.Smooth(p.Nodes[0].Auto[Fx.Pan]);
+        p.Nodes[0].Label = "verse one"; p.Start = p.Nodes[0].Pos + 1; p.EndMark = p.Start + 5; p.Touch();
+        string proj = Path.Combine(outDir, "proj", "song.chop");
+        bool ok = s.WriteProject(proj);
+        string before = Sig(p);
+        string expA = s.ExportFile();
+        var s2 = new Stage { Host = new NoHost(), TestMode = true };
+        s2.Frame(surf.Canvas, W, H, null, surf);
+        s2.OpenProject(proj);
+        WaitLoaded(s2, surf);
+        string after = Sig(s2.P);
+        string expB = s2.ExportFile();
+        bool same = File.ReadAllBytes(expA).AsSpan().Slice(100).SequenceEqual(File.ReadAllBytes(expB).AsSpan().Slice(100));
+        Line($"project: saved {ok} ({new FileInfo(proj).Length / 1024.0:0.0} KB, {p.Nodes.Count} nodes, {p.Zones.Count} zones, {p.Marks.Count} notes, {p.Comments.Count} comments), reopened identical {before == after}, export of the reopened project bit-identical {same}, name '{s2.ProjectPath != null && Path.GetFileName(s2.ProjectPath) == "song.chop"}', unsaved {s2.Dirty}");
+        if (before != after) { Line("  before: " + before); Line("  after:  " + after); }
+
+        // Session: autosave after an edit, restore in a fresh stage as after a restart.
+        ProjectFile.SessionPath = Path.Combine(outDir, "session.chop");
+        s2.EnableAutoSave();
+        s2.Press(Key.Z); // a speed zone at the playhead: an edit
+        s2.Frame(surf.Canvas, W, H, null, surf);
+        s2.ForceAutoSave();
+        string live = Sig(s2.P);
+        var s3 = new Stage { Host = new NoHost(), TestMode = true };
+        bool restored;
+        lock (s3.Sync) restored = s3.RestoreSession();
+        s3.Frame(surf.Canvas, W, H, null, surf);
+        Line($"session: autosaved after an edit, restored {restored}, identical {Sig(s3.P) == live}, project name kept {s3.ProjectPath == s2.ProjectPath}, unsaved mark kept {s3.Dirty}");
+        // Ctrl+S on a named project writes it in place, Ctrl+N clears, Ctrl+Z brings the canvas back.
+        s3.Press(Key.S, true);
+        Line($"Ctrl+S: unsaved {s3.Dirty}, project now has {ProjectFile.Read(proj).Zones.Count} zones");
+        int nn = s3.P.Nodes.Count;
+        s3.Press(Key.N, true);
+        int afterNew = s3.P.Nodes.Count;
+        s3.Press(Key.Z, true);
+        Line($"Ctrl+N: nodes {nn} -> {afterNew}, Ctrl+Z -> {s3.P.Nodes.Count}");
+
+        // A folder moved with its project: files are found by their relative paths. Then a file goes missing.
+        string d1 = Path.Combine(outDir, "moveme"), d2 = Path.Combine(outDir, "moved");
+        try { Directory.Delete(d1, true); } catch { }
+        try { Directory.Delete(d2, true); } catch { }
+        Directory.CreateDirectory(Path.Combine(d1, "audio"));
+        string wav = Path.Combine(d1, "audio", "a" + Path.GetExtension(files[0])); // not a WAV: those are mapped in place and stay locked
+        File.Copy(files[0], wav);
+        var s4 = new Stage { Host = new NoHost(), TestMode = true };
+        s4.Frame(surf.Canvas, W, H, null, surf);
+        s4.DropFiles(new[] { wav }, 300, 300, false);
+        WaitLoaded(s4, surf);
+        s4.WriteProject(Path.Combine(d1, "p.chop"));
+        Directory.Move(d1, d2);
+        var s5 = new Stage { Host = new NoHost(), TestMode = true };
+        s5.Frame(surf.Canvas, W, H, null, surf);
+        s5.OpenProject(Path.Combine(d2, "p.chop"));
+        WaitLoaded(s5, surf);
+        Line($"moved folder: node found at {Path.GetRelativePath(outDir, s5.P.Nodes[0].Clip.Path)}, missing {s5.P.Nodes[0].Clip.Missing}");
+        string movedWav = s5.P.Nodes[0].Clip.Path;
+        File.Delete(movedWav);
+        var s6 = new Stage { Host = new NoHost(), TestMode = true };
+        s6.Frame(surf.Canvas, W, H, null, surf);
+        s6.OpenProject(Path.Combine(d2, "p.chop"));
+        Run(s6, surf, 0.5);
+        string ex = null;
+        try { s6.P.EndMark = 2; s6.P.Touch(); ex = s6.ExportFile(); } catch (Exception e) { ex = "threw " + e.Message; }
+        Line($"missing file: nodes kept {s6.P.Nodes.Count}, missing {s6.P.Nodes.FirstOrDefault()?.Clip.Missing}, length kept {s6.P.Nodes.FirstOrDefault()?.Len:0.000} s, export {(ex == null ? "none" : ex.StartsWith("threw") ? ex : Dur(ex))}");
     }
 
     public static int SelfTest(string outDir, string[] files)
@@ -709,6 +799,10 @@ static class Tests
         while (lw.Elapsed.TotalSeconds < 2.6) { s.Frame(surf.Canvas, W, H, null, surf); lo = Math.Min(lo, p.Cursor - p.Start); hi = Math.Max(hi, p.Cursor - p.Start); Thread.Sleep(3); }
         Line($"loop of 1 s for 2.6 s: playhead stayed in [{lo:0.00}, {hi:0.00}], still playing {s.Player.Playing}");
         s.TogglePlay();
+        s.Press(Key.L);
+
+        // 4. Project files and the session.
+        ProjectTest(s, files, outDir, surf, Line);
         Line($"version {Updater.Current}");
         File.WriteAllText(Path.Combine(outDir, "report.txt"), sb.ToString());
         return 0;
@@ -802,6 +896,13 @@ static class Tests
         var sw = Stopwatch.StartNew();
         s.DropFiles(files, 300, 300, false); // a row, as a plain drop lands
         sb.AppendLine($"drop: {sw.ElapsedMilliseconds} ms for {s.P.Nodes.Count} nodes · {Mem()}");
+        {
+            string pj = report + ".chop";
+            var w = Stopwatch.StartNew(); s.SaveProjectTo(pj); double save = w.Elapsed.TotalMilliseconds;
+            var s2 = new Stage { Host = new NoHost(), TestMode = true };
+            w.Restart(); s2.OpenProject(pj); double open = w.Elapsed.TotalMilliseconds;
+            sb.AppendLine($"project of {s.P.Nodes.Count} nodes: {new FileInfo(pj).Length / 1024} KB, save {save:0} ms, open {open:0} ms ({s2.P.Nodes.Count} nodes)");
+        }
         s.Press(Key.F);
         var times = new List<double>();
         var total = Stopwatch.StartNew();

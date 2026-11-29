@@ -279,6 +279,7 @@ sealed class Project
     public double EndMark = double.NaN; // where they stop; NaN = end of the last node
     public double Cursor;             // playhead
     public int Revision;              // bumped on every change; used as a render cache key
+    public int Edits;                 // bumped by every undo step, undo and redo: the "unsaved changes" counter
 
     double endCache; int endRev = -1, endCount = -1;
     public double ContentEnd
@@ -310,11 +311,13 @@ sealed class Project
     public void Push(string tag = null)
     {
         long now = Environment.TickCount64;
+        Edits++;
         if (tag != null && tag == lastTag && now - lastPush < 700) { lastPush = now; return; }
         lastTag = tag; lastPush = now;
         undo.Push(Snapshot()); redo.Clear();
     }
 
+    public void ClearHistory() { undo.Clear(); redo.Clear(); lastTag = null; }
     public bool Undo() => Swap(undo, redo);
     public bool Redo() => Swap(redo, undo);
 
@@ -325,7 +328,7 @@ sealed class Project
         var s = from.Pop();
         foreach (var n in s.Nodes) { n.Revive(); n.Placed = false; n.Pop.Snap(0.95f); n.Pop.T = 1; }
         Nodes = s.Nodes; Zones = s.Zones; Media = s.Media; Marks = s.Marks; Comments = s.Comments; Start = s.Start; EndMark = s.End;
-        lastTag = null; Revision++;
+        lastTag = null; Revision++; Edits++;
         return true;
     }
 }

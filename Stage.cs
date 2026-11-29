@@ -174,6 +174,7 @@ sealed partial class Stage
             DrawPanels(); Prof.Mark("panels");
             ui.EndFrame();
             UpdateTitle();
+            AutoSaveTick();
             Editing = edit != null;
             if (edit != null) Anim.Busy = true; // the caret blinks
             frameSurf = null;
@@ -243,6 +244,13 @@ sealed partial class Stage
     public void DropFiles(string[] files, float x, float y, bool column)
     {
         if (files == null || files.Length == 0) return;
+        // A project file opens in place of the canvas; anything dropped with it is added on top.
+        if (files.FirstOrDefault(ProjectFile.Is) is string proj)
+        {
+            OpenProject(proj);
+            files = files.Where(f => !ProjectFile.Is(f)).ToArray();
+            if (files.Length == 0) return;
+        }
         P.Push();
         ClearSelection();
         bool first = P.Nodes.Count == 0 && P.Media.Count == 0;
@@ -323,6 +331,7 @@ sealed partial class Stage
             foreach (var n in P.Nodes)
             {
                 var c = n.Clip;
+                if (c.Missing) continue; // kept with its saved length until the file is back
                 if (c.Error != null && !c.Ready && !c.HasPeaks) (bad ??= new()).Add(c);
                 else if (!c.Loading && (c.PcmComplete || c.HasPeaks)) n.FitLen(); // header lengths can be estimates
             }
@@ -631,7 +640,9 @@ sealed partial class Stage
         switch (k)
         {
             case Key.Space: TogglePlay(); break;
-            case Key.S when ctrl: SaveAs(); break;
+            case Key.S when ctrl && alt: SaveAs(); break;
+            case Key.S when ctrl: SaveProject(shift); break;
+            case Key.N when ctrl: NewProject(); break;
             case Key.S: Split(true); break;
             case Key.Delete: case Key.Back: DeleteSelected(); break;
             case Key.Z when ctrl && shift: case Key.Y when ctrl: if (P.Redo()) AfterUndo(); break;
@@ -1609,7 +1620,7 @@ sealed partial class Stage
                     downloading = true;
                     try { await Updater.Apply(update); } finally { downloading = false; }
                 }
-                lock (Sync) updateStatus = "restarting…";
+                lock (Sync) { updateStatus = "restarting…"; SaveSession(); }
                 Updater.Restart();
             }
             catch (Exception ex) { lock (Sync) { updateStatus = "failed: " + ex.Message; Toast("update failed: " + ex.Message); } }
@@ -1711,7 +1722,7 @@ sealed partial class Stage
             }
             if (preDelay >= 0) Anim.Busy = true;
         }
-        string t = "Chop";
+        string t = ProjectPath != null ? ProjectName + (Dirty ? " •" : "") + " — Chop" : "Chop";
         if (P.Nodes.Count > 0)
         {
             t += $" — {P.Nodes.Count} node{(P.Nodes.Count == 1 ? "" : "s")} · {Th.Time(ResultLen, 2)} · {P.Rate} Hz";

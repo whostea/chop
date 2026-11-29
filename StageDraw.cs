@@ -510,7 +510,7 @@ sealed partial class Stage
                 paint.Shader = null;
                 Anim.Busy = true;
             }
-            else if (clip.Error != null && !clip.HasPeaks) ui.Text("can't decode", r.MidX, (top + bot) / 2, 11, Th.Dim, false, 0);
+            else if (clip.Error != null && !clip.HasPeaks) ui.Text(clip.Missing ? "file not found" : "can't decode", r.MidX, (top + bot) / 2, 11, Th.Dim, false, 0);
 
             if (n.HasAuto && r.Width > 8)
             {
@@ -1709,7 +1709,7 @@ sealed partial class Stage
         else if (update != null && !updateBusy) { if (ui.Button("supd", new SKRect(right - 150, y - 15, right, y + 15), updateReady ? "restart to update" : "update now", false, true)) InstallUpdate(); }
         else if (ui.Button("schk", new SKRect(right - 110, y - 15, right, y + 15), "check now", false, false, !updateBusy)) CheckUpdate(true);
 
-        if (ui.Button("ssave", new SKRect(x0, card.Bottom - 54, x0 + 130, card.Bottom - 22), "save as…  Ctrl+S", false, false, P.Nodes.Count > 0)) { settings = false; SaveAs(); }
+        if (ui.Button("ssave", new SKRect(x0, card.Bottom - 54, x0 + 130, card.Bottom - 22), "save audio as…  Ctrl+Alt+S", false, false, P.Nodes.Count > 0)) { settings = false; SaveAs(); }
         if (ui.Button("sdone", new SKRect(right - 96, card.Bottom - 54, right, card.Bottom - 22), "done", false, true)) settings = false;
         c.Restore();
         if (dirty) { cfg.Save(); SchedulePre(); }
@@ -1764,7 +1764,9 @@ sealed partial class Stage
         ("Del,  Ctrl+D", "delete, duplicate"),
         ("Ctrl+Z,  Ctrl+Y", "undo, redo"),
         ("DRAG OUT", "drag the result out · click or Ctrl+C: copy as a file"),
-        ("Ctrl+S,  Ctrl+E,  Ctrl+O", "save as, show the last export in " + FileManager + ", open files"),
+        ("Ctrl+S,  Ctrl+Shift+S,  Ctrl+N", "save the project (.chop), save it as, new canvas · the canvas also autosaves and comes back on restart"),
+        ("Ctrl+O,  drop a .chop", "add files / open a project (Ctrl+Z: back to the previous canvas)"),
+        ("Ctrl+Alt+S,  Ctrl+E", "save the audio as…, show the last export in " + FileManager),
         ("Ctrl+R,  Ctrl+Shift+C", "show the node's file in " + FileManager + ",  copy its path"),
         ("Esc,  F11", "close panels / deselect, full screen"),
     };

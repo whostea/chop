@@ -7,6 +7,7 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 ## What it does
 
 - **Canvas, not tracks.** Navigate it like a node graph: one zoom for both axes at the cursor, right-drag pans (with inertia), `F` frames everything. Pull a node's bottom edge to make it taller and see more of its waveform. Nodes snap to each other, to the markers and to the playhead.
+- **Nothing gets lost.** The canvas autosaves a second after every change (and on exit, and right before an update restarts the app) and comes back exactly as it was on the next start. `Ctrl+S` saves a `.chop` project file: plain JSON that references the audio (absolute and relative paths, so a folder moved together with its project still opens). Double-click a `.chop` in Explorer, drop it on the canvas or `Ctrl+O` it to open; `Ctrl+Z` brings back the canvas it replaced. Nodes whose file is gone stay where they were, silent, until the file is back.
 - **Start and end markers.** The playhead runs from `START` to `END`; that stretch is also what gets exported. Drag across the ruler to select it in one go (outside it the canvas goes dim), press `R` to fit it to the selected nodes or zone, or drag the flags, or press `[` and `]` at the playhead.
 - **Lengths before decoding.** The duration is read from the file header in well under a millisecond (WAV, AIFF, FLAC, MP3, Ogg Vorbis/Opus, MP4/M4A), so a dragged file already shows its real size while it is still in the air. Decoding then streams in behind it and the node is playable right away.
 - **Thousands of files, little RAM.** Samples live on disk, not in memory: WAV is read in place, everything else is decoded once into a cache file (`%LOCALAPPDATA%\Chop\cache`, 20 GB by default, oldest files go first) that is memory-mapped, so the OS pages it in and out as needed. Waveforms come from small peak files and are decoded only for what is on screen, nearest first, on all cores at the lowest priority; playback and export ask for exactly the range they need and jump the queue. A drop of ~1000 long MP3s (16 GB) stays around 300 MB of private memory with frames at ~4 ms. Drawing scales the same way: far-out cards are plain bars, shadows are cached nine-patches instead of per-frame blurs, and the window only redraws when something on it changes — a thousand cards on a 2560×1440 screen draw in ~6 ms even on the CPU rasterizer. Waveforms are built from a fine 64-frame min/max level (made once from the cached samples when you zoom into a clip) and drawn as one opaque rect per pixel column, so zooming into a 20-minute file stays at a few ms per frame.
@@ -51,7 +52,8 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Speed, pitch, gain | right-click the node |
 | Drag the result out | drag the `DRAG OUT` button; a plain click or `Ctrl+C` copies it as a file |
-| Save as, show the last export in Explorer | `Ctrl+S`, `Ctrl+E` |
+| Project: save, save as, new canvas | `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+N` (the canvas also autosaves) |
+| Save the audio as, show the last export in Explorer | `Ctrl+Alt+S`, `Ctrl+E` |
 | Node's file: show in Explorer, copy its path | `Ctrl+R`, `Ctrl+Shift+C`; the node panel also opens it in its default app |
 | Full screen | `F11` |
 | Reset a slider | double-click or right-click it |

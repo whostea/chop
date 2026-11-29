@@ -228,6 +228,36 @@ static class Updater
         Environment.Exit(0);
     }
 
+    /// <summary>
+    /// Double-clicking a .chop file opens it in the installed Chop (per user, HKCU, no admin). Only the installed
+    /// copy registers itself, so a portable or test copy never steals the association. Written only when it changed.
+    /// </summary>
+    public static void RegisterProjectType()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            string exe = Exe;
+            if (!Path.GetDirectoryName(exe).EndsWith(@"\Programs\Chop", StringComparison.OrdinalIgnoreCase)) return;
+            string cmd = $"\"{exe}\" \"%1\"";
+            using var root = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Classes");
+            using (var k = root.OpenSubKey(@"Chop.Project\shell\open\command"))
+                if (k?.GetValue(null) as string == cmd) return;
+            using (var ext = root.CreateSubKey(".chop")) ext.SetValue(null, "Chop.Project");
+            using (var t = root.CreateSubKey("Chop.Project"))
+            {
+                t.SetValue(null, "Chop project");
+                using (var i = t.CreateSubKey("DefaultIcon")) i.SetValue(null, $"\"{exe}\",0");
+                using (var c = t.CreateSubKey(@"shell\open\command")) c.SetValue(null, cmd);
+            }
+            SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); // SHCNE_ASSOCCHANGED: Explorer picks up the icon
+        }
+        catch { }
+    }
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll")]
+    static extern void SHChangeNotify(int eventId, int flags, IntPtr item1, IntPtr item2);
+
     /// <summary>Remove the leftover from a previous update.</summary>
     public static void Cleanup()
     {
@@ -250,6 +280,8 @@ static class Updater
         })
             try { File.Delete(lnk); } catch { }
         try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Chop", false); } catch { }
+        try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\Chop.Project", false); } catch { }
+        try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\.chop", false); } catch { }
         // Only ever remove the folder the installer creates, never an arbitrary one a portable copy sits in.
         if (!dir.EndsWith(@"\Programs\Chop", StringComparison.OrdinalIgnoreCase)) return;
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{dir}\"")
