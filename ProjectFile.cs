@@ -46,7 +46,7 @@ static class ProjectFile
         public List<Pt>[] Auto;
     }
 
-    public sealed class ZoneD { public double T0, T1; public float Y, Hgt; public List<Pt> Pts; }
+    public sealed class ZoneD { public double T0, T1; public float Y, Hgt; public List<Pt> Pts; public bool Export; public string Name; public int Hue; }
     public sealed class MediaD { public int File; public double T, Wt; public float Y, Hw; }
     public sealed class MarkD { public double T; public string Text; public int Hue; }
     public sealed class CommentD { public double T0, T1; public float Y0, Y1; public string Text; public int Hue; }
@@ -93,7 +93,7 @@ static class ProjectFile
                 FadeIn = n.FadeIn, FadeOut = n.FadeOut, Y = n.Y, Hgt = n.Hgt, KeepPitch = n.KeepPitch, Mute = n.Mute, Whole = n.Whole, Semis = n.Semis,
                 Auto = n.HasAuto ? n.Auto.Select(a => a is { Count: > 0 } ? a.Select(Pt.Of).ToList() : null).ToArray() : null,
             });
-        foreach (var q in p.Zones) d.Zones.Add(new ZoneD { T0 = q.T0, T1 = q.T1, Y = q.Y, Hgt = q.Hgt, Pts = q.Pts.Select(Pt.Of).ToList() });
+        foreach (var q in p.Zones) d.Zones.Add(new ZoneD { T0 = q.T0, T1 = q.T1, Y = q.Y, Hgt = q.Hgt, Pts = q.Pts.Select(Pt.Of).ToList(), Export = q.Export, Name = q.Export ? q.Name : null, Hue = q.Hue });
         foreach (var m in p.Media) d.Media.Add(new MediaD { File = FileOf(m.Asset.Path), T = m.T, Wt = m.Wt, Y = m.Y, Hw = m.Hw });
         foreach (var m in p.Marks) d.Marks.Add(new MarkD { T = m.T, Text = m.Text, Hue = m.Hue });
         foreach (var c in p.Comments) d.Comments.Add(new CommentD { T0 = c.T0, T1 = c.T1, Y0 = c.Y0, Y1 = c.Y1, Text = c.Text, Hue = c.Hue });

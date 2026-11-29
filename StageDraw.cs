@@ -103,7 +103,7 @@ sealed partial class Stage
         foreach (var q in P.Zones)
         {
             float a = T2X(q.T0), b = T2X(q.T1);
-            if (b < 0 || a > W) continue;
+            if (q.Export || b < 0 || a > W) continue;
             paint.Color = ZoneCol.A(q.Selected ? 0.06f : 0.035f);
             c.DrawRect(a, RulerH, b - a, H - RulerH, paint);
         }
@@ -237,6 +237,7 @@ sealed partial class Stage
         c.ClipRect(new SKRect(0, RulerH, W, H));
         foreach (var q in P.Zones)
         {
+            if (q.Export) continue; // drawn as frames
             var r = ZoneRect(q);
             float pop = q.Pop.To(1, dt), sel = q.Sel.To(q.Selected ? 1 : 0, dt), hot = q.Hot.To(hoverZ == q || grabZ == q ? 1 : 0, dt);
             if (r.Right < -40 || r.Left > W + 40 || r.Bottom < RulerH - 40 || r.Top > H + 40) continue;
@@ -671,6 +672,7 @@ sealed partial class Stage
             ui.Fill(r, 4, Th.Accent.A(0.10f));
             ui.Stroke(r, 4, Th.Accent.A(0.8f));
         }
+        DrawExportTabs();
         float sa = snapA.To(!double.IsNaN(snapLine) && mode != Mode.None ? 1 : 0, dt);
         if (!double.IsNaN(snapLine)) snapShown = snapLine;
         if (sa > 0.01f) ui.Line(T2X(snapShown), RulerH, T2X(snapShown), H, Th.Accent.A(0.7f * sa), 1);
@@ -765,7 +767,8 @@ sealed partial class Stage
         {
             float a = T2X(q.T0), b = T2X(q.T1);
             if (b < 0 || a > W) continue;
-            ui.Fill(new SKRect(a, RulerH - 8, b, RulerH - 4), 2, ZoneCol.A(q.Selected ? 0.95f : 0.6f));
+            if (q.Export) ui.Fill(new SKRect(a, RulerH - 13, b, RulerH - 10), 1.5f, ExCol(q).A(q.Selected ? 0.95f : 0.6f));
+            else ui.Fill(new SKRect(a, RulerH - 8, b, RulerH - 4), 2, ZoneCol.A(q.Selected ? 0.95f : 0.6f));
         }
 
         if (has)
@@ -1165,6 +1168,8 @@ sealed partial class Stage
             zoneDrag = false;
             if (my > RulerH && my < d.Top - 4) AddZoneAt(mx, my);
         }
+        x += bs + gap;
+        if (IconButton("exz", new SKRect(x, cy - bs / 2, x + bs, cy + bs / 2), "range", "export zone around the selection  E · or Alt-drag a frame on the canvas", false, P.Nodes.Count > 0, Th.Hues[0])) AddExportZone();
         x += bs + gap;
         if (IconButton("snap", new SKRect(x, cy - bs / 2, x + bs, cy + bs / 2), "magnet", Cfg.I.Snap ? "snapping on (Shift: off while dragging)" : "snapping off (Shift: on while dragging)", Cfg.I.Snap))
         { Cfg.I.Snap = !Cfg.I.Snap; Cfg.I.Save(); }
@@ -1756,7 +1761,9 @@ sealed partial class Stage
         ("C", "comment frame around the selection · drag its title to move the group"),
         ("drag on empty space", "box select"),
         ("click empty / ruler", "move the playhead"),
-        ("drag the ruler,  Alt-drag", "select the export range, outside it goes dim · Alt-drag the ruler: scrub"),
+        ("E,  Alt-drag empty space", "export zone around the selection / draw one: its tab has play and DRAG (drag out, or click to copy the file)"),
+        ("Ctrl+Shift+E", "render every export zone into the export folder · double-click a tab: rename"),
+        ("drag the ruler", "select the main range, outside it goes dim · Alt-drag the ruler: scrub"),
         ("R,  double-click the ruler", "range = the selected nodes / zone,  range = everything"),
         ("drag START / END flags", "where playback and export begin and stop"),
         ("[  or  I,   ]  or  O", "set start / end at the playhead"),

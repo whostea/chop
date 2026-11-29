@@ -7,6 +7,7 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 ## What it does
 
 - **Canvas, not tracks.** Navigate it like a node graph: one zoom for both axes at the cursor, right-drag pans (with inertia), `F` frames everything. Pull a node's bottom edge to make it taller and see more of its waveform. Nodes snap to each other, to the markers and to the playhead.
+- **Export zones: many cuts at once.** A frame on the canvas renders what it covers (its stretch of time, and only the nodes it overlaps in height) to its own file. `E` frames the selected nodes, `Alt`-drag on empty space draws one, the dock has a button. The tab above each frame has a play button (plays just that cut), its name (double-click to rename; the file is named after it) and a `DRAG` handle: drag it out to Explorer, a DAW or a chat, or click it to copy the file. Select several frames and one drag takes them all; `Ctrl+Shift+E` renders every frame into the export folder. Frames are saved with the project and change nothing in playback.
 - **Nothing gets lost.** The canvas autosaves a second after every change (and on exit, and right before an update restarts the app) and comes back exactly as it was on the next start. `Ctrl+S` saves a `.chop` project file: plain JSON that references the audio (absolute and relative paths, so a folder moved together with its project still opens). Double-click a `.chop` in Explorer, drop it on the canvas or `Ctrl+O` it to open; `Ctrl+Z` brings back the canvas it replaced. Nodes whose file is gone stay where they were, silent, until the file is back.
 - **Start and end markers.** The playhead runs from `START` to `END`; that stretch is also what gets exported. Drag across the ruler to select it in one go (outside it the canvas goes dim), press `R` to fit it to the selected nodes or zone, or drag the flags, or press `[` and `]` at the playhead.
 - **Lengths before decoding.** The duration is read from the file header in well under a millisecond (WAV, AIFF, FLAC, MP3, Ogg Vorbis/Opus, MP4/M4A), so a dragged file already shows its real size while it is still in the air. Decoding then streams in behind it and the node is playable right away.
@@ -39,7 +40,8 @@ An audio sandbox on an infinite canvas. Drop sound files anywhere: **X is time, 
 | Trim / fade | drag a node's edge / the dots in its top corners |
 | Select | click, `Ctrl`/`Shift`+click, or drag a box on empty space |
 | Playhead | click empty space or the ruler; drag on the ruler to scrub |
-| Export range | drag across the ruler (or `Alt`-drag anywhere; `Alt`-drag on the ruler scrubs). `R`: the range hugs the selection. Double-click the ruler: everything again |
+| Export zones | `E` around the selection, `Alt`-drag on empty space, or the dock button; drag a tab's `DRAG` out, click it to copy, `Ctrl+Shift+E` renders them all |
+| Main range | drag across the ruler (`Alt`-drag on the ruler scrubs). `R`: the range hugs the selection. Double-click the ruler: everything again |
 | Start / end | drag the `START` / `END` flags, or `[` / `]` (also `I` / `O`) at the playhead. Double-click a flag to reset it |
 | Play / stop, loop | `Space`, `L` |
 | Cut a node | `S` cuts the node under the mouse where the mouse is (no node under it: at the playhead) |

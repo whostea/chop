@@ -344,14 +344,15 @@ sealed class Surface : Control, IHost
         try { if (window.Clipboard != null) await window.Clipboard.SetTextAsync(text); } catch { }
     });
 
-    public void DragFile(string path) => Ui(async () =>
+    public void DragFiles(string[] paths) => Ui(async () =>
     {
         try
         {
-            var file = await window.StorageProvider.TryGetFileFromPathAsync(path);
-            if (file == null || lastPress == null) return;
+            var files = new List<IStorageFile>();
+            foreach (var p in paths) if (await window.StorageProvider.TryGetFileFromPathAsync(p) is { } f) files.Add(f);
+            if (files.Count == 0 || lastPress == null) return;
             var data = new DataObject();
-            data.Set(DataFormats.Files, new[] { file });
+            data.Set(DataFormats.Files, files.ToArray());
             await DragDrop.DoDragDrop(lastPress, data, DragDropEffects.Copy);
         }
         catch { }
@@ -359,14 +360,15 @@ sealed class Surface : Control, IHost
         Stage.Push(new In { Kind = InKind.Up, Button = 0, X = (float)lastPos.X, Y = (float)lastPos.Y });
     });
 
-    public void CopyFile(string path) => Ui(async () =>
+    public void CopyFiles(string[] paths) => Ui(async () =>
     {
         try
         {
-            var file = await window.StorageProvider.TryGetFileFromPathAsync(path);
-            if (file == null || window.Clipboard == null) return;
+            var files = new List<IStorageFile>();
+            foreach (var p in paths) if (await window.StorageProvider.TryGetFileFromPathAsync(p) is { } f) files.Add(f);
+            if (files.Count == 0 || window.Clipboard == null) return;
             var data = new DataObject();
-            data.Set(DataFormats.Files, new[] { file });
+            data.Set(DataFormats.Files, files.ToArray());
             await window.Clipboard.SetDataObjectAsync(data);
         }
         catch { }
@@ -402,8 +404,10 @@ static class Tests
         public string Copied;
         public void Frame() { }
         public void Title(string s) { }
-        public void DragFile(string path) { }
-        public void CopyFile(string path) => Copied = path;
+        public string[] Dragged;
+        public void DragFiles(string[] paths) => Dragged = paths;
+        public void CopyFiles(string[] paths) { Copied = paths[0]; CopiedAll = paths; }
+        public string[] CopiedAll;
         public void PickFolder(Action<string> done) { }
         public void PickFiles(Action<string[]> done) { }
         public void SaveAs(string suggested, Action<string> done) { }
@@ -453,6 +457,98 @@ static class Tests
         foreach (var c in p.Comments) sb.Append(string.Format(inv, "C[{0:0.###} {1}]", c.T0, c.Text));
         sb.Append(string.Format(inv, "S{0:0.###} E{1:0.###} R{2}", p.Start, p.End, p.Rate));
         return sb.ToString();
+    }
+
+    static void ExportZoneTest(string[] files, string outDir, SKSurface surf, Action<string> Line)
+    {
+        var host = new NoHost();
+        var s = new Stage { Host = host, TestMode = true };
+        var p = s.P;
+        s.Frame(surf.Canvas, W, H, null, surf);
+        s.DropFiles(new[] { files[0], files[0], files[^1] }, 300, 300, true);
+        WaitLoaded(s, surf);
+        // Three rows: two of the same file at t = 0, the third further right.
+        p.Nodes[0].Pos = 0; p.Nodes[0].Y = 0; p.Nodes[1].Pos = 0; p.Nodes[1].Y = 200; p.Nodes[2].Pos = 5; p.Nodes[2].Y = 400;
+        foreach (var n in p.Nodes) n.Hgt = 96;
+        p.Touch();
+        s.Press(Key.F); Run(s, surf, 1.2);
+        var n0 = p.Nodes[0]; var n1 = p.Nodes[1];
+
+        // E around one selected node.
+        foreach (var n in p.Nodes) n.Selected = n == n0;
+        s.Press(Key.E);
+        var e1 = p.Zones.FirstOrDefault(q => q.Export);
+        Line($"export zone by E: made {e1 != null}, covers {e1?.T0:0.00}..{e1?.T1:0.00} s, nodes inside {s.ExCount(e1)}");
+        e1.T0 = 2; e1.T1 = 6; p.Touch();
+
+        // Alt-drag on empty canvas draws a second one, around the second row only.
+        s.AltDrag(surf.Canvas, W, H, s.ScreenX(1), s.ScreenY(n1.Y - 20), s.ScreenX(4), s.ScreenY(n1.Bottom + 20));
+        var e2 = p.Zones.Where(q => q.Export).FirstOrDefault(q => q != e1);
+        Line($"Alt-drag: second zone {e2 != null}, {e2?.T0:0.00}..{e2?.T1:0.00} s, nodes inside {(e2 == null ? -1 : s.ExCount(e2))}, export zones {p.Zones.Count(q => q.Export)}, playback zones {p.FrozenZones().Length}");
+        Run(s, surf, 0.5);
+        using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 90)) File.WriteAllBytes(Path.Combine(outDir, "exportzones.png"), data.ToArray());
+
+        // Drag the tab out: one file of exactly the zone.
+        var (dx, dy) = s.ExDragPoint(e1);
+        s.Mouse(surf.Canvas, W, H, InKind.Move, dx, dy);
+        s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy);
+        s.Mouse(surf.Canvas, W, H, InKind.Move, dx + 40, dy + 10);
+        s.Mouse(surf.Canvas, W, H, InKind.Up, dx + 40, dy + 10);
+        string f1 = host.Dragged?.FirstOrDefault();
+        Line($"drag the DRAG tab: {host.Dragged?.Length ?? 0} file, {(f1 == null ? "none" : Dur(f1))}");
+
+        // Only the nodes inside: the zone around row 1 must equal that node alone rendered over the same time.
+        var solo = p.Nodes.Where(n => n != n0).ToList();
+        foreach (var n in solo) n.Mute = true;
+        p.Start = 2; p.EndMark = 6; p.Touch();
+        string whole = s.ExportFile();
+        foreach (var n in solo) n.Mute = false;
+        p.Touch();
+        bool same = f1 != null && File.ReadAllBytes(f1).AsSpan(100).SequenceEqual(File.ReadAllBytes(whole).AsSpan(100));
+        Line($"zone takes only the nodes it overlaps: bit-identical to the same node rendered alone {same}");
+
+        // Click (no drag) copies; with both selected, one drag takes both.
+        (dx, dy) = s.ExDragPoint(e2);
+        s.Mouse(surf.Canvas, W, H, InKind.Move, dx, dy);
+        s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy); s.Mouse(surf.Canvas, W, H, InKind.Up, dx, dy);
+        Line($"click on DRAG: copied {host.CopiedAll?.Length ?? 0} file {Path.GetFileName(host.Copied)}");
+        e1.Selected = e2.Selected = true;
+        host.Dragged = null;
+        (dx, dy) = s.ExDragPoint(e1);
+        s.Mouse(surf.Canvas, W, H, InKind.Move, dx, dy);
+        s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy);
+        s.Mouse(surf.Canvas, W, H, InKind.Move, dx + 40, dy);
+        s.Mouse(surf.Canvas, W, H, InKind.Up, dx + 40, dy);
+        Line($"two selected, drag one tab: {host.Dragged?.Length ?? 0} files ({string.Join(", ", host.Dragged?.Select(Path.GetFileName) ?? Array.Empty<string>())})");
+
+        // Rename by double-clicking the title; the file follows the name.
+        var (tx, ty) = s.ExTitlePoint(e1);
+        s.Mouse(surf.Canvas, W, H, InKind.Move, tx, ty);
+        s.Mouse(surf.Canvas, W, H, InKind.Down, tx, ty); s.Mouse(surf.Canvas, W, H, InKind.Up, tx, ty);
+        s.Mouse(surf.Canvas, W, H, InKind.Down, tx, ty, 0, 2); s.Mouse(surf.Canvas, W, H, InKind.Up, tx, ty, 0, 2);
+        s.Type("kick loop"); s.Press(Key.Enter);
+        Line($"rename: '{e1.Name}', file {Path.GetFileName(s.ExportZone(e1))} · the other keeps '{e2.Name}'");
+
+        // Play button: plays just that cut.
+        var (px, py) = s.ExPlayPoint(e2);
+        p.Cursor = 0;
+        s.Mouse(surf.Canvas, W, H, InKind.Move, px, py);
+        s.Mouse(surf.Canvas, W, H, InKind.Down, px, py); s.Mouse(surf.Canvas, W, H, InKind.Up, px, py);
+        Run(s, surf, 1.0);
+        Line($"play button: solo {s.SoloZone == e2}, playhead {p.Cursor:0.00} s inside {e2.T0:0.00}..{e2.T1:0.00}");
+        s.TogglePlay();
+
+        // Saved with the project; Ctrl+Shift+E writes them all.
+        string pj = Path.Combine(outDir, "zones.chop");
+        s.WriteProject(pj);
+        var s2 = new Stage { Host = new NoHost(), TestMode = true };
+        s2.Frame(surf.Canvas, W, H, null, surf);
+        s2.OpenProject(pj);
+        Line($"saved and reopened: export zones {s2.P.Zones.Count(q => q.Export)}, names {string.Join(", ", s2.P.Zones.Where(q => q.Export).Select(q => q.Name == "" ? "(auto)" : q.Name))}");
+        host.Revealed = null;
+        s.Press(Key.E, true, true);
+        Line($"Ctrl+Shift+E: shows {Path.GetFileName(host.Revealed)} in the export folder");
+        // Moving a frame or its edges never reloads the mix: it is not part of playback.
     }
 
     static void ProjectTest(Stage s, string[] files, string outDir, SKSurface surf, Action<string> Line)
@@ -803,6 +899,8 @@ static class Tests
 
         // 4. Project files and the session.
         ProjectTest(s, files, outDir, surf, Line);
+        // 5. Export zones.
+        ExportZoneTest(files, outDir, surf, Line);
         Line($"version {Updater.Current}");
         File.WriteAllText(Path.Combine(outDir, "report.txt"), sb.ToString());
         return 0;

@@ -133,7 +133,7 @@ sealed partial class Stage
         }
         var zones = d.Zones.Select(s =>
         {
-            var q = new SpeedZone { T0 = s.T0, T1 = Math.Max(s.T0 + 0.05, s.T1), Y = s.Y, Hgt = s.Hgt > 0 ? s.Hgt : 150, Pts = (s.Pts ?? new()).Select(p => p.To()).ToList() };
+            var q = new SpeedZone { T0 = s.T0, T1 = Math.Max(s.T0 + 0.01, s.T1), Y = s.Y, Hgt = s.Hgt > 0 ? s.Hgt : 150, Pts = (s.Pts ?? new()).Select(p => p.To()).ToList(), Export = s.Export, Name = s.Name ?? "", Hue = s.Hue };
             q.Smooth();
             return q;
         }).ToList();

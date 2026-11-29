@@ -186,6 +186,11 @@ sealed class SpeedZone
     public const double MinV = -1, MaxV = 1;   // 0.5x .. 2x
     public double T0, T1; public float Y, Hgt = 150;
     public List<ZPt> Pts = new();
+    /// <summary>
+    /// An export zone instead of a speed zone: a frame on the canvas. What it covers in time and height (the nodes
+    /// it overlaps) renders to its own file, dragged out from the tab above it. It changes nothing in playback.
+    /// </summary>
+    public bool Export; public string Name = ""; public int Hue;
     public bool Selected;
     public Spring Pop = new(0.6f, 380, 0.6f), Sel = new(0, 600, 1f), Hot = new(0, 600, 1f);
 
@@ -297,7 +302,7 @@ sealed class Project
     }
     public double End => double.IsNaN(EndMark) ? Math.Max(ContentEnd, Start) : Math.Max(EndMark, Start);
     public void Touch() => Revision++;
-    public SpeedZone[] FrozenZones() => Zones.Where(z => z.Pts.Count > 0 && z.Len > 0).Select(z => z.Clone()).ToArray();
+    public SpeedZone[] FrozenZones() => Zones.Where(z => !z.Export && z.Pts.Count > 0 && z.Len > 0).Select(z => z.Clone()).ToArray();
 
     sealed record State(List<Node> Nodes, List<SpeedZone> Zones, List<MediaItem> Media, List<Mark> Marks, List<Comment> Comments, double Start, double End);
     readonly Stack<State> undo = new(), redo = new();
