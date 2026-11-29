@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <Version>0.5.7</Version>
+    <Version>0.5.8</Version>
     <Company>whostea</Company>
     <Product>Chop</Product>
   </PropertyGroup>

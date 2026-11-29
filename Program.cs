@@ -93,7 +93,7 @@ sealed class MainWindow : Window
         var surface = new Surface(this);
         Content = surface;
         Opened += (_, _) => surface.Start();
-        Closed += (_, _) => { lock (surface.Stage.Sync) surface.Stage.SaveSession(); surface.Stage.Player.Dispose(); };
+        Closed += (_, _) => { surface.Stage.SaveSessionFromUi(); surface.Stage.Player.Dispose(); };
     }
 }
 
@@ -159,10 +159,11 @@ sealed class Surface : Control, IHost
         Focus();
         // The canvas of the last run comes back, unless Chop was started to open a project.
         Stage.AutoSave = true;
-        if (!Program.StartFiles.Any(ProjectFile.Is)) lock (Stage.Sync) Stage.RestoreSession();
+        // On the render thread, never under Sync here (see Stage.Later); queued work runs before the dropped files.
+        if (!Program.StartFiles.Any(ProjectFile.Is)) Stage.Later(() => Stage.RestoreSession());
         if (Program.StartFiles.Length > 0)
             Stage.Push(new In { Kind = InKind.Drop, X = 520, Y = 240, Files = Program.StartFiles });
-        if (Cfg.I.CheckUpdates) lock (Stage.Sync) Stage.CheckUpdate(false);
+        if (Cfg.I.CheckUpdates) Stage.Later(() => Stage.CheckUpdate(false));
         Frame();
     }
 

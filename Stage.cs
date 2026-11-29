@@ -58,6 +58,20 @@ static class Prof
 sealed partial class Stage
 {
     public readonly object Sync = new();
+
+    // Work handed over from the UI thread, run at the start of the next frame (on the render thread, inside Sync).
+    // The UI thread must never block while holding Sync: any wait there (file I/O, Parallel.For, even a lock inside
+    // TimeZoneInfo) dispatches sent window messages, Avalonia's WndProc then waits for the compositor, and the
+    // compositor is waiting for Sync in Frame: a deadlock, the window hangs as "not responding".
+    readonly List<Action> later = new();
+    public void Later(Action a) { lock (later) later.Add(a); Host?.Frame(); }
+    void RunLater()
+    {
+        Action[] run;
+        lock (later) { if (later.Count == 0) return; run = later.ToArray(); later.Clear(); }
+        foreach (var a in run)
+            try { a(); } catch (Exception ex) { Toast(ex.Message); }
+    }
     public Project P = new();
     public IHost Host;
     public readonly Player Player = new();
@@ -155,6 +169,7 @@ sealed partial class Stage
             ui.C = c; ui.Dt = dt;
 
             Prof.Begin();
+            RunLater();
             PumpInput();
             LayoutPanels();
             UpdateFiles(); Prof.Mark("files");
@@ -681,7 +696,7 @@ sealed partial class Stage
         }
     }
 
-    void OpenFiles() => Host?.PickFiles(f => { lock (Sync) DropFiles(f, T2X(P.ContentEnd), W2Y(Node.H / 2), false); Host?.Frame(); });
+    void OpenFiles() => Host?.PickFiles(f => Later(() => DropFiles(f, T2X(P.ContentEnd), W2Y(Node.H / 2), false)));
     void ToggleLoop() { loop = !loop; Cfg.I.Loop = loop; Cfg.I.Save(); ApplyRange(); }
 
     void AfterUndo()

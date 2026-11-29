@@ -67,10 +67,19 @@ sealed partial class Stage
     }
 
     /// <summary>Writes the session now and waits for it (exit, update restart). Call inside Sync.</summary>
-    public void SaveSession()
+    public void SaveSession() => WriteSession(SessionJson());
+
+    /// <summary>For the UI thread (window closing): only the capture holds Sync, the waiting and writing happen outside it.</summary>
+    public void SaveSessionFromUi()
+    {
+        string json;
+        lock (Sync) json = SessionJson();
+        WriteSession(json);
+    }
+
+    void WriteSession(string json)
     {
         if (!AutoSave) return;
-        string json = SessionJson();
         Task t; lock (autoGate) t = autoTask;
         try { t.Wait(3000); } catch { }
         try { ProjectFile.WriteText(ProjectFile.SessionPath, json); autoLast = json; } catch { }

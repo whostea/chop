@@ -1662,7 +1662,7 @@ sealed partial class Stage
         ui.Text("Export folder", x0, y, 12.5f, Th.Dim);
         ui.Text(ui.Fit(cfg.ExportDir, right - x1 - 90, 12), x1, y, 12, Th.Text);
         if (ui.Button("dir", new SKRect(right - 78, y - 15, right, y + 15), "change"))
-            Host?.PickFolder(p => { lock (Sync) { Cfg.I.ExportDir = p; Cfg.I.Save(); } Host?.Frame(); });
+            Host?.PickFolder(p => Later(() => { Cfg.I.ExportDir = p; Cfg.I.Save(); }));
         y += 46;
 
         ui.Text("Format", x0, y, 12.5f, Th.Dim);
