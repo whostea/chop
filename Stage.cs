@@ -15,6 +15,9 @@ interface IHost
     void PickFiles(Action<string[]> done);
     void SaveAs(string suggested, Action<string> done);
     void Open(string pathOrUrl);
+    /// <summary>Shows the file selected in the system file manager.</summary>
+    void Reveal(string path);
+    void CopyText(string text);
     /// <summary>0 arrow, 1 resize horizontally, 2 hand, 3 move, 4 text, 5 resize diagonally, 6 resize vertically.</summary>
     void SetCursor(int kind);
     void ToggleFullscreen();
@@ -82,16 +85,16 @@ sealed partial class Stage
     float mx, my; bool lmb, rPressed, rReleased, mPressed, mReleased, ctrl, shift, alt;
     float wheel, wheelX;
 
-    enum Mode { None, Pan, Marquee, Move, TrimL, TrimR, FadeIn, FadeOut, NodeHeight, Scrub, MarkA, MarkB, Note, CommentMove, CommentSize, ZoneMove, ZoneL, ZoneR, ZoneH, ZonePt, ZoneHandle, MediaMove, MediaSize }
+    enum Mode { None, Pan, Marquee, Move, TrimL, TrimR, FadeIn, FadeOut, NodeHeight, Scrub, MarkA, MarkB, Note, CommentMove, CommentSize, ZoneMove, ZoneL, ZoneR, ZoneH, ZonePt, ZoneHandle, MediaMove, MediaSize, Range }
     Mode mode; int panButton; float downX, downY, panX, panY; bool moved, pushed, baseShift, rMoved;
     Node grab; double grabOff, oPos, oLen, oSrc; float grabOffY, oHgt;
     readonly List<(Node n, double pos, float y)> origs = new();
     readonly List<(SpeedZone z, double t0, float y)> zOrigs = new();
     readonly List<(MediaItem m, double t, float y)> mOrigs = new();
     readonly HashSet<Node> baseSel = new();
-    double mqT, mqY;
+    double mqT, mqY, rangeT0;
     Node hover; Mode hoverZone; bool hoverMute;
-    double snapLine = double.NaN; readonly Spring snapA = new(0, 500, 1);
+    double snapLine = double.NaN; readonly Spring snapA = new(0, 500, 1), rangeDim = new(0, 400, 1);
 
     // notes on the timeline, comment frames
     Mark selMark, grabMark, hoverMark; Comment selComment, grabC, hoverC; bool hoverCSize;
@@ -636,9 +639,16 @@ sealed partial class Stage
             case Key.Z: AddZone(); break;
             case Key.D when ctrl: Duplicate(); break;
             case Key.A when ctrl: foreach (var n in P.Nodes) n.Selected = true; selMark = null; selComment = null; break;
+            case Key.C when ctrl && shift: CopyPaths(); break;
             case Key.C when ctrl: CopyOut(); break;
             case Key.C: AddComment(); break;
-            case Key.E when ctrl: Directory.CreateDirectory(Cfg.I.ExportDir); Host?.Open(Cfg.I.ExportDir); break;
+            case Key.E when ctrl:
+                // Shows the last export selected when there is one, otherwise just the folder.
+                if (lastPath != null && File.Exists(lastPath)) Host?.Reveal(lastPath);
+                else { Directory.CreateDirectory(Cfg.I.ExportDir); Host?.Open(Cfg.I.ExportDir); }
+                break;
+            case Key.R when ctrl: RevealSelected(); break;
+            case Key.R: RangeToSelection(); break;
             case Key.O when ctrl: OpenFiles(); break;
             case Key.Escape: if (ctx != null || volOpen) { ctx = null; volOpen = false; } else ClearSelection(); break;
             case Key.OemOpenBrackets: case Key.I: SetStart(P.Cursor); break;
@@ -677,6 +687,78 @@ sealed partial class Stage
         P.Push("mark");
         P.EndMark = Math.Max(P.Start + 0.01, t);
         Changed(false);
+    }
+
+    void SetRange(double a, double b, bool toast)
+    {
+        if (b - a < 0.01) return;
+        P.Push("mark");
+        P.Start = Math.Max(0, a); P.EndMark = b;
+        Changed(false);
+        if (!Player.Playing) Seek(P.Start);
+        if (toast) Toast("export range " + Th.Time(b - a, 2));
+    }
+
+    void RangeAll()
+    {
+        if (P.Nodes.Count == 0) return;
+        P.Push("mark"); P.Start = 0; P.EndMark = double.NaN; Changed(false);
+        Toast("export range: everything");
+    }
+
+    /// <summary>R: the export range hugs whatever is selected (nodes, zones, pictures); with nothing selected, everything.</summary>
+    void RangeToSelection()
+    {
+        double a = double.MaxValue, b = double.MinValue;
+        foreach (var n in P.Nodes) if (n.Selected) { a = Math.Min(a, n.Pos); b = Math.Max(b, n.End); }
+        foreach (var q in P.Zones) if (q.Selected) { a = Math.Min(a, q.T0); b = Math.Max(b, q.T1); }
+        foreach (var m in P.Media) if (m.Selected) { a = Math.Min(a, m.T); b = Math.Max(b, m.T + m.Wt); }
+        if (a > b) { if (P.Nodes.Count > 0) SetRange(0, P.ContentEnd, true); return; }
+        SetRange(a, b, true);
+    }
+
+    /// <summary>Source files of what the panel shows, or of the selection.</summary>
+    List<string> FocusPaths()
+    {
+        var list = new List<string>();
+        if (ctx is Node cn) list.Add(cn.Clip.Path);
+        foreach (var n in P.Nodes) if (n.Selected) list.Add(n.Clip.Path);
+        foreach (var m in P.Media) if (m.Selected) list.Add(m.Asset.Path);
+        return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    static string FileManager => OperatingSystem.IsWindows() ? "Explorer" : OperatingSystem.IsMacOS() ? "Finder" : "the file manager";
+
+    void RevealFile(string p)
+    {
+        if (p == null) return;
+        if (!File.Exists(p)) { Toast("the file is gone: " + p); return; }
+        Host?.Reveal(p);
+    }
+
+    void OpenFile(string p)
+    {
+        if (p == null) return;
+        if (!File.Exists(p)) { Toast("the file is gone: " + p); return; }
+        Host?.Open(p);
+    }
+
+    /// <summary>Ctrl+R: the selected node's file in Explorer; with nothing selected, the last export.</summary>
+    void RevealSelected()
+    {
+        var ps = FocusPaths();
+        if (ps.Count > 0) RevealFile(ps[0]);
+        else if (lastPath != null && File.Exists(lastPath)) Host?.Reveal(lastPath);
+        else Toast("select a node to show its file");
+    }
+
+    void CopyPaths()
+    {
+        var ps = FocusPaths();
+        if (ps.Count == 0 && lastPath != null) ps.Add(lastPath);
+        if (ps.Count == 0) return;
+        Host?.CopyText(string.Join(Environment.NewLine, ps));
+        Toast(ps.Count == 1 ? "copied the path" : $"copied {ps.Count} paths");
     }
 
     // ---------- playback ----------
@@ -787,8 +869,8 @@ sealed partial class Stage
         double best = t, bd = 9 / pps;
         void Try(double c) { double d = Math.Abs(c - t); if (d < bd) { bd = d; best = c; } }
         Try(0);
-        if (mode != Mode.MarkA) Try(P.Start);
-        if (mode != Mode.MarkB) Try(P.End);
+        if (mode is not (Mode.MarkA or Mode.Range)) Try(P.Start);
+        if (mode is not (Mode.MarkB or Mode.Range)) Try(P.End);
         if (cursor && !Player.Playing) Try(P.Cursor);
         foreach (var m in P.Marks) if (m != grabMark) Try(m.T);
         foreach (var n in P.Nodes)
@@ -990,6 +1072,13 @@ sealed partial class Stage
                 return;
             }
             case Mode.Scrub: Seek(Snap(X2T(mx), null, false, false)); break;
+            case Mode.Range:
+                if (moved)
+                {
+                    double t = Math.Max(0, Snap(X2T(mx), null, false, false)), a = Math.Min(rangeT0, t), b = Math.Max(rangeT0, t);
+                    if (b - a >= 0.01) { Undoable("mark"); P.Start = a; P.EndMark = b; Changed(false); }
+                }
+                break;
             case Mode.MarkA:
                 if (moved) { Undoable("mark"); P.Start = Math.Clamp(Snap(X2T(mx), null), 0, Math.Max(0, P.End - 0.01)); Changed(false); }
                 break;
@@ -1125,7 +1214,9 @@ sealed partial class Stage
             if (mode == Mode.Marquee) { if (!baseShift) ClearSelection(); Seek(Snap(X2T(mx), null, false, false)); volOpen = false; }
             else if (mode == Mode.Move && !ctrl && !shift) { foreach (var n in P.Nodes) n.Selected = n == grab; }
             else if (mode == Mode.Note) Seek(grabMark.T);
+            else if (mode == Mode.Range && my > RulerH) { ClearSelection(); Seek(rangeT0); }
         }
+        else if (mode == Mode.Range && pushed) { if (!Player.Playing) Seek(P.Start); Toast("export range " + Th.Time(P.End - P.Start, 2)); }
         if (mode is Mode.NodeHeight or Mode.ZoneH && moved) Changed(false);
         if (mode == Mode.Note) P.Marks.Sort((a, b) => a.T.CompareTo(b.T));
         snapLine = double.NaN;
@@ -1201,8 +1292,12 @@ sealed partial class Stage
                 if (ui.Double) { P.Push(); P.EndMark = double.NaN; Changed(false); Toast("end marker follows the last node"); return; }
                 mode = Mode.MarkB; return;
             }
-            mode = Mode.Scrub;
+            // Double click on the ruler: the range covers everything again.
+            if (ui.Double) { RangeAll(); return; }
+            // Click: move the playhead. Drag: select the export range. Alt-drag: scrub.
             Seek(Snap(X2T(mx), null, false, false));
+            rangeT0 = P.Cursor;
+            mode = alt ? Mode.Scrub : Mode.Range;
             return;
         }
         var n = NodeAt(mx, my);
@@ -1231,6 +1326,7 @@ sealed partial class Stage
                 return;
             }
             selMark = null; selComment = null;
+            if (alt) { mode = Mode.Range; rangeT0 = Math.Max(0, Snap(X2T(mx), null, false, false)); return; }
             mode = Mode.Marquee; mqT = X2T(mx); mqY = Y2W(my); baseShift = shift || ctrl;
             baseSel.Clear();
             if (baseShift) foreach (var s in P.Nodes) if (s.Selected) baseSel.Add(s);
@@ -1553,7 +1649,7 @@ sealed partial class Stage
     }
     public string Stats => RenderStats();
     public void TestApply(Action<Node> f, bool structural) { foreach (var n in P.Nodes) n.Selected = true; ApplyNodes(null, f, structural); }
-    public void Press(Key k, bool ctrl = false) { this.ctrl = ctrl; shift = alt = false; OnKey(k); this.ctrl = false; }
+    public void Press(Key k, bool ctrl = false, bool shift = false) { this.ctrl = ctrl; this.shift = shift; alt = false; OnKey(k); this.ctrl = this.shift = false; }
     public void Type(string s) => TypeText(s);
     public void OpenSettings() => settings = true;
     public void OpenControls(object target) => OpenCtx(target);
@@ -1588,7 +1684,7 @@ sealed partial class Stage
     {
         int ck = 0;
         if (mode == Mode.Pan && rMoved || mode is Mode.CommentMove or Mode.ZoneMove or Mode.MediaMove) ck = 3;
-        else if (mode is Mode.TrimL or Mode.TrimR or Mode.MarkA or Mode.MarkB or Mode.Note or Mode.ZoneL or Mode.ZoneR) ck = 1;
+        else if (mode is Mode.TrimL or Mode.TrimR or Mode.MarkA or Mode.MarkB or Mode.Range or Mode.Note or Mode.ZoneL or Mode.ZoneR) ck = 1;
         else if (mode is Mode.FadeIn or Mode.FadeOut or Mode.None) ck = 2;
         else if (mode is Mode.CommentSize or Mode.MediaSize) ck = 5;
         else if (mode is Mode.NodeHeight or Mode.ZoneH) ck = 6;

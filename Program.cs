@@ -324,6 +324,22 @@ sealed class Surface : Control, IHost
 
     public void Open(string pathOrUrl) => Ui(() => { try { Process.Start(new ProcessStartInfo(pathOrUrl) { UseShellExecute = true }); } catch { } });
 
+    public void Reveal(string path) => Ui(() =>
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows()) Process.Start("explorer.exe", "/select,\"" + path + "\"");
+            else if (OperatingSystem.IsMacOS()) Process.Start("open", new[] { "-R", path });
+            else Process.Start(new ProcessStartInfo(Path.GetDirectoryName(path) ?? path) { UseShellExecute = true });
+        }
+        catch { }
+    });
+
+    public void CopyText(string text) => Ui(async () =>
+    {
+        try { if (window.Clipboard != null) await window.Clipboard.SetTextAsync(text); } catch { }
+    });
+
     public void DragFile(string path) => Ui(async () =>
     {
         try
@@ -388,6 +404,9 @@ static class Tests
         public void PickFiles(Action<string[]> done) { }
         public void SaveAs(string suggested, Action<string> done) { }
         public void Open(string pathOrUrl) { }
+        public string Revealed, Text;
+        public void Reveal(string path) => Revealed = path;
+        public void CopyText(string text) => Text = text;
         public void SetCursor(int kind) { }
         public void ToggleFullscreen() { }
     }
@@ -609,6 +628,37 @@ static class Tests
                 s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy); s.Mouse(surf.Canvas, W, H, InKind.Up, dx, dy);
                 s.Mouse(surf.Canvas, W, H, InKind.Down, dx, dy, 0, 2); s.Mouse(surf.Canvas, W, H, InKind.Up, dx, dy, 0, 2);
                 Line($"double click on the node body: panel open {s.Ctx == n0}, markers unchanged {p.Start == ms0 && (p.EndMark == me0 || double.IsNaN(p.EndMark) && double.IsNaN(me0))}");
+                s.Press(Key.Escape);
+            }
+            // Export range: drag on the ruler, R on a node, double click on the ruler, the node's file.
+            {
+                s.Press(Key.F); Run(s, surf, 1.2);
+                float ax = s.ScreenX(n0.Pos + n0.Len * 0.2), bx = s.ScreenX(n0.Pos + n0.Len * 0.6), rgy = 42;
+                s.Mouse(surf.Canvas, W, H, InKind.Move, ax, rgy);
+                s.Mouse(surf.Canvas, W, H, InKind.Down, ax, rgy);
+                s.Mouse(surf.Canvas, W, H, InKind.Move, (ax + bx) / 2, rgy);
+                s.Mouse(surf.Canvas, W, H, InKind.Move, bx, rgy);
+                Run(s, surf, 0.5);
+                using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 90)) File.WriteAllBytes(Path.Combine(outDir, "range.png"), data.ToArray());
+                s.Mouse(surf.Canvas, W, H, InKind.Up, bx, rgy);
+                Line($"ruler drag: range {p.End - p.Start:0.00} s (want {n0.Len * 0.4:0.00}), from +{p.Start - n0.Pos:0.00} s (want {n0.Len * 0.2:0.00}), playhead at its start {Math.Abs(p.Cursor - p.Start) < 1e-6}");
+                foreach (var n in p.Nodes) n.Selected = n == n0;
+                s.Press(Key.R);
+                Line($"R on a node: range edges off by {Math.Abs(p.Start - n0.Pos) + Math.Abs(p.End - n0.End):0.000000} s");
+                float cx = s.ScreenX(n0.Pos + n0.Len * 0.4);
+                s.Mouse(surf.Canvas, W, H, InKind.Move, cx, rgy);
+                s.Mouse(surf.Canvas, W, H, InKind.Down, cx, rgy); s.Mouse(surf.Canvas, W, H, InKind.Up, cx, rgy);
+                s.Mouse(surf.Canvas, W, H, InKind.Down, cx, rgy, 0, 2); s.Mouse(surf.Canvas, W, H, InKind.Up, cx, rgy, 0, 2);
+                Line($"double click on the ruler: start {p.Start:0.00}, end follows the nodes {double.IsNaN(p.EndMark)}");
+                var nh = (NoHost)s.Host;
+                foreach (var n in p.Nodes) n.Selected = n == n0;
+                s.Wheel(surf.Canvas, W, H, W / 2, 120, -4); Run(s, surf, 0.8);
+                s.OpenControls(n0); Run(s, surf, 0.8);
+                using (var img = surf.Snapshot()) using (var data = img.Encode(SKEncodedImageFormat.Png, 90)) File.WriteAllBytes(Path.Combine(outDir, "panel.png"), data.ToArray());
+                s.Press(Key.Escape);
+                s.Press(Key.R, true);
+                s.Press(Key.C, true, true);
+                Line($"Ctrl+R shows {Path.GetFileName(nh.Revealed)} (node {n0.Clip.Name}), Ctrl+Shift+C copied the same path {nh.Text == n0.Clip.Path}");
                 s.Press(Key.Escape);
             }
             Line($"3 x undo: zones {p.Zones.Count}");

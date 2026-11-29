@@ -654,6 +654,17 @@ sealed partial class Stage
     void DrawOverlays()
     {
         var c = ui.C;
+        // Outside a chosen export range the canvas goes dim, so what will be exported is obvious.
+        bool ranged = P.Nodes.Count > 0 && (P.Start > 1e-9 || !double.IsNaN(P.EndMark));
+        float dimA = rangeDim.To(ranged ? 1 : 0, dt);
+        if (dimA > 0.01f)
+        {
+            float xa = Math.Clamp(T2X(P.Start), 0, W), xb = Math.Clamp(T2X(P.End), 0, W);
+            paint.Style = SKPaintStyle.Fill; paint.IsAntialias = false; paint.Color = new SKColor(4, 5, 8, (byte)(120 * dimA));
+            if (xa > 0) c.DrawRect(0, RulerH, xa, H - RulerH, paint);
+            if (xb < W) c.DrawRect(xb, RulerH, W - xb, H - RulerH, paint);
+            paint.IsAntialias = true;
+        }
         if (mode == Mode.Marquee && moved)
         {
             var r = SKRect.Create(Math.Min(mx, T2X(mqT)), Math.Min(my, W2Y(mqY)), Math.Abs(mx - T2X(mqT)), Math.Abs(my - W2Y(mqY)));
@@ -764,6 +775,16 @@ sealed partial class Stage
                 paint.Shader = sh;
                 c.DrawRect(xa, RulerH - 3, xb - xa, 3, paint);
                 paint.Shader = null;
+            }
+            if (mode is Mode.Range or Mode.MarkA or Mode.MarkB && moved)
+            {
+                string len = Th.Time(P.End - P.Start, 2);
+                if (SpeedZone.PlayTime(P.FrozenZones(), P.Start, P.End) is var pl && Math.Abs(pl - (P.End - P.Start)) > 0.005) len += "  →  " + Th.Time(pl, 2);
+                float pw = ui.Measure(len, 11.5f, true) + 22, px = Math.Clamp((xa + xb) / 2, pw / 2 + 6, W - pw / 2 - 6);
+                var pr = new SKRect(px - pw / 2, RulerH + 8, px + pw / 2, RulerH + 32);
+                ui.Fill(pr, 12, new SKColor(10, 11, 15, 235));
+                ui.Stroke(pr, 12, Th.Accent.A(0.6f));
+                ui.Text(len, px, pr.MidY, 11.5f, Th.Text, true, 0);
             }
             Flag(xa, "START", Th.StartCol, false, mode == Mode.MarkA);
             Flag(xb, double.IsNaN(P.EndMark) ? "END · auto" : "END", Th.EndCol, true, mode == Mode.MarkB);
@@ -958,6 +979,22 @@ sealed partial class Stage
                 c.DrawLine(12, 4, 12, 15, iconPaint);
                 p.MoveTo(7.5f, 10.5f); p.LineTo(12, 15); p.LineTo(16.5f, 10.5f); c.DrawPath(p, iconPaint);
                 c.DrawLine(5, 19.5f, 19, 19.5f, iconPaint);
+                break;
+            case "folder":
+                p.MoveTo(3.5f, 7); p.LineTo(3.5f, 18.5f); p.LineTo(20.5f, 18.5f); p.LineTo(20.5f, 8.5f); p.LineTo(11.5f, 8.5f); p.LineTo(9.5f, 6); p.LineTo(3.5f, 6); p.Close();
+                c.DrawPath(p, iconPaint);
+                c.DrawLine(3.5f, 11, 20.5f, 11, iconPaint);
+                break;
+            case "launch":
+                p.MoveTo(11, 5); p.LineTo(5, 5); p.LineTo(5, 19); p.LineTo(19, 19); p.LineTo(19, 13); c.DrawPath(p, iconPaint);
+                c.DrawLine(12, 12, 19.5f, 4.5f, iconPaint);
+                p.Reset(); p.MoveTo(14, 4.5f); p.LineTo(19.5f, 4.5f); p.LineTo(19.5f, 10); c.DrawPath(p, iconPaint);
+                break;
+            case "range":
+                c.DrawLine(4.5f, 5, 4.5f, 19, iconPaint); c.DrawLine(19.5f, 5, 19.5f, 19, iconPaint);
+                c.DrawLine(7.5f, 12, 16.5f, 12, iconPaint);
+                p.MoveTo(10, 9); p.LineTo(7.5f, 12); p.LineTo(10, 15); c.DrawPath(p, iconPaint);
+                p.Reset(); p.MoveTo(14, 9); p.LineTo(16.5f, 12); p.LineTo(14, 15); c.DrawPath(p, iconPaint);
                 break;
             case "save":
                 p.MoveTo(5, 4.5f); p.LineTo(16.5f, 4.5f); p.LineTo(19.5f, 7.5f); p.LineTo(19.5f, 19.5f); p.LineTo(4.5f, 19.5f); p.LineTo(4.5f, 4.5f); c.DrawPath(p, iconPaint);
@@ -1278,6 +1315,12 @@ sealed partial class Stage
             if (IconButton("cmute", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), n.Mute ? "muted" : "volume", n.Mute ? "unmute  Ctrl+M" : "mute  Ctrl+M", n.Mute, true, MuteCol)) { bool mu = !n.Mute; ApplyNodes(null, s => s.Mute = mu, false); }
             bx -= bs + gap;
             if (IconButton("crn", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "rename", "rename  F2")) BeginEdit(n, n.Name);
+            bx -= bs + gap + 8;
+            if (IconButton("crange", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "range", "export range = " + (sel.Count > 1 ? "these nodes" : "this node") + "  R")) RangeToSelection();
+            bx -= bs + gap;
+            if (IconButton("cext", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "launch", "open the file in its default app")) OpenFile(n.Clip.Path);
+            bx -= bs + gap;
+            if (IconButton("crev", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "folder", "show the file in " + FileManager + "  Ctrl+R · copy path  Ctrl+Shift+C")) RevealFile(n.Clip.Path);
             bx -= 12;
 
             paint.Color = NodeColor(n); paint.Style = SKPaintStyle.Fill;
@@ -1352,6 +1395,8 @@ sealed partial class Stage
             if (IconButton("zdel", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "trash", "delete zone  Del")) { P.Push(); P.Zones.Remove(q); ctx = null; Changed(true); }
             bx -= bs + gap;
             if (IconButton("zflat", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "flat", "flatten to 1×")) FlattenZone(q);
+            bx -= bs + gap;
+            if (IconButton("zrange", new SKRect(bx, y1 - bs / 2, bx + bs, y1 + bs / 2), "range", "export range = this zone  R")) SetRange(q.T0, q.T1, true);
             bx -= 12;
             Icon("zone", new SKRect(x - 2, y1 - 9, x + 16, y1 + 9), ZoneCol);
             var (lo, hi) = q.Range();
@@ -1711,13 +1756,16 @@ sealed partial class Stage
         ("C", "comment frame around the selection · drag its title to move the group"),
         ("drag on empty space", "box select"),
         ("click empty / ruler", "move the playhead"),
+        ("drag the ruler,  Alt-drag", "select the export range, outside it goes dim · Alt-drag the ruler: scrub"),
+        ("R,  double-click the ruler", "range = the selected nodes / zone,  range = everything"),
         ("drag START / END flags", "where playback and export begin and stop"),
         ("[  or  I,   ]  or  O", "set start / end at the playhead"),
         ("Space,  L", "play / stop,  loop"),
         ("Del,  Ctrl+D", "delete, duplicate"),
         ("Ctrl+Z,  Ctrl+Y", "undo, redo"),
         ("DRAG OUT", "drag the result out · click or Ctrl+C: copy as a file"),
-        ("Ctrl+S,  Ctrl+E,  Ctrl+O", "save as, open export folder, open files"),
+        ("Ctrl+S,  Ctrl+E,  Ctrl+O", "save as, show the last export in " + FileManager + ", open files"),
+        ("Ctrl+R,  Ctrl+Shift+C", "show the node's file in " + FileManager + ",  copy its path"),
         ("Esc,  F11", "close panels / deselect, full screen"),
     };
 
